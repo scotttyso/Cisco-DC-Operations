@@ -24,6 +24,9 @@ sent to the APIC while you edit this tab.
 
 - The APIC list is shared by all signed-in operators, but each person's saved credentials are separate and
   encrypted.
-- Remote login domains are sent as `apic:<domain>\<username>`; local usernames stay plain.
+- **Login domain:** leave **Use the default login domain** checked (in the shared credentials and in a per-APIC
+  override) to log in as just `<username>`. Uncheck it and enter a domain to log in as `apic:<domain>\<username>`
+  to the APIC API and as `apic#<domain>\<username>` over SSH to the APIC and its switches. The SSH form is a single
+  backslash on the wire (the doubled backslash you type in a shell, `ssh 'apic#dom\\user'@host`, is only shell escaping).
 - Passwords are never shown again. Leave a password field blank to keep the saved one.
 - Changing an APIC's address or TLS setting removes its server-specific saved credentials.

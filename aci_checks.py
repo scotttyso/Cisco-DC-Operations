@@ -15,7 +15,7 @@ from netmiko.exceptions import NetmikoAuthenticationException
 
 from aci_ifstatus_common import (
     COMMAND, MAC_QUERY, ISIS_QUERY, LEGACY_MAC_COMMAND, LEGACY_ISIS_COMMAND, ROLE_COMMANDS, ApicClient, CaptureCancelled,
-    aci_login_username, capture_leaf_commands, check_capture_cancelled, command_label,
+    aci_login_username, aci_ssh_username, capture_leaf_commands, check_capture_cancelled, command_label,
     discover_active_nodes, fqdn, moquery_attributes, parse_interface_brief, validate_role_commands,
     upgraded_role_commands,
     validate_reconnect_limits,
@@ -56,7 +56,8 @@ def capture_snapshot(apic: dict, username: str, password: str, baseline: dict | 
         raise ValueError("Select all switches, leaf, or spine")
     command_lists = (validate_role_commands(baseline_role_commands(baseline)) if baseline
                      else upgraded_role_commands(role_commands))
-    username = aci_login_username(username, apic.get("domain", "local"))
+    login_name = aci_login_username(username, apic.get("domain", "local"))
+    username = aci_ssh_username(username, apic.get("domain", "local"))
     if baseline:
         if baseline["apic_id"] != apic["id"] or baseline["apic"] != apic["address"]:
             raise ValueError("Baseline belongs to a different APIC profile/address")
@@ -64,7 +65,7 @@ def capture_snapshot(apic: dict, username: str, password: str, baseline: dict | 
     else:
         client = ApicClient(apic["address"], verify_tls=bool(apic["verify_tls"]))
         try:
-            client.login(username, password)
+            client.login(login_name, password)
             check_capture_cancelled(cancel_event)
             leaves = discover_active_nodes(client)
         finally:

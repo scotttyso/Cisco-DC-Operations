@@ -76,6 +76,7 @@ class JumpConnectionTests(unittest.TestCase):
         client_type.assert_called_once_with("apic.corp.test", verify_tls=True)
         client_type.return_value.login.assert_called_once_with("apic:TACACS\\netops", "switch-secret")
         capture.assert_called_once()
+        self.assertEqual(capture.call_args.args[1], "apic#TACACS\\netops")
         self.assertEqual(capture.call_args.kwargs["jump"], jump)
         self.assertEqual(snapshot["ssh_connection"], "nexus_dashboard")
         self.assertNotIn("rescue-secret", str(snapshot))
@@ -87,6 +88,45 @@ class JumpConnectionTests(unittest.TestCase):
         self.assertEqual(profile_credential_values(existing, "netops", "", "new-rescue")["rescue_password"], "new-rescue")
         with self.assertRaises(ValueError):
             profile_credential_values(existing, "other-user", "")
+
+
+class ApicLoginDomainUITests(unittest.TestCase):
+    def build(self, existing, kind="apic"):
+        import automation_ui as web
+        from nicegui import ui
+        from nicegui.client import Client
+        stack = contextlib.ExitStack()
+        stack.enter_context(Client(ui.page("/_domain_test")))
+        stack.enter_context(patch.object(web, "owner", return_value="operator"))
+        store = stack.enter_context(patch.object(web, "STORE", create=True))
+        store.credential_scope.return_value = "scope"
+        store.credentials.return_value = existing
+        store.shared_credentials.return_value = {}
+        with ui.column():
+            credentials = web.InventoryCredentials(kind)
+        return stack, credentials
+
+    def test_apic_credentials_offer_a_default_domain_checkbox(self):
+        stack, credentials = self.build({})
+        with stack:
+            self.assertTrue(credentials.use_default_domain.value)
+            credentials.username.value, credentials.password.value = "netops", "synthetic-secret"
+            self.assertEqual(credentials.values()["domain"], "local")
+            credentials.use_default_domain.value = False
+            with self.assertRaisesRegex(ValueError, "Enter the login domain"):
+                credentials.values()
+            credentials.domain.value = "TACACS"
+            self.assertEqual(credentials.values()["domain"], "TACACS")
+        stack, credentials = self.build({"username": "netops", "password": "x", "domain": "TACACS"})
+        with stack:
+            self.assertFalse(credentials.use_default_domain.value)
+            self.assertEqual(credentials.domain.value, "TACACS")
+        stack, credentials = self.build({"username": "netops", "password": "x", "domain": "local"})
+        with stack:
+            self.assertTrue(credentials.use_default_domain.value)
+        stack, credentials = self.build({}, kind="dashboard")
+        with stack:
+            self.assertIsNone(credentials.use_default_domain)
 
 
 class AccountUITests(unittest.IsolatedAsyncioTestCase):
@@ -3351,6 +3391,11 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(self.store.credentials("operator", "aci:" + profile), {})
         self.assertEqual(common.aci_login_username("netops", "TACACS"), "apic:TACACS\\netops")
         self.assertEqual(common.aci_login_username("netops", "local"), "netops")
+        self.assertEqual(common.aci_ssh_username("netops", "TACACS"), "apic#TACACS\\netops")
+        for domain in ("local", "", None):
+            self.assertEqual(common.aci_ssh_username("netops", domain), "netops")
+        for prefixed in ("apic#TACACS\\netops", "apic:TACACS\\netops"):
+            self.assertEqual(common.aci_ssh_username(prefixed, "Other"), prefixed)
 
     def test_dashboard_inventory_and_credentials_are_independent_of_apics(self):
         profile = self.store.save_dashboard("ND Production", "https://ND.example.com/", domain="local")

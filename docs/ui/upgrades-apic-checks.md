@@ -16,7 +16,7 @@ The script only reads fabric state; it does not change the fabric.
 
 ## What the script checks
 
-The bundled script (v4.3.0) runs **117 checks** in four groups. Many apply only to certain current or target
+The bundled script (v4.3.1) runs **117 checks** in four groups. Many apply only to certain current or target
 releases or to certain hardware; a check that does not apply ends as **N/A**. Checks that need the target version
 end as **MANUAL CHECK REQUIRED** when no target version is available. Everything is read-only. 109 checks query the
 APIC API only. The 8 marked **Needs SSH** also log in to the APICs over SSH or run commands on the APIC; **API checks

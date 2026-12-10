@@ -35,7 +35,7 @@ from aci_checks import (ATTENTION_STATES, capture_snapshot, delete_old_snapshots
                         save_snapshot, snapshot_results, ssh_diagnostic_report, summarize_results)
 import aci_puv
 from aci_ifstatus_common import (DIAGNOSTIC_COMMANDS, ROLE_COMMANDS, ApicClient, CaptureCancelled,
-                               aci_login_username, check_capture_cancelled, command_label, validate_role_commands)
+                               aci_login_username, aci_ssh_username, check_capture_cancelled, is_default_domain, command_label, validate_role_commands)
 from oidc_auth import OIDCLoginError, create_oidc_client, role_from_claims
 from nxos_jobs import NXJob, nd_image_selections, nd_switch_selection
 from nd_interfaces import InterfaceDescriptions, filter_interface_rows, nd_helpers, validate_description
@@ -466,8 +466,17 @@ class InventoryCredentials:
         self.override = None if self.shared else ui.switch("Override shared credentials", value=bool(self.existing))
         self.rescue = None
         with ui.column().classes("w-full") as fields:
-            self.domain = ui.input("Login domain", value=self.existing.get("domain", profile.get("domain", "local") if self.existing and profile
-                                   else self.inherited.get("domain", "local"))).props("outlined").classes("w-full")
+            saved_domain = self.existing.get("domain", profile.get("domain", "local") if self.existing and profile
+                                              else self.inherited.get("domain", "local"))
+            self.use_default_domain = None
+            if kind == "apic":
+                self.use_default_domain = ui.checkbox("Use the default login domain", value=is_default_domain(saved_domain))
+                self.use_default_domain.tooltip("Checked: log in as <username>. Unchecked: log in to the APIC and its "
+                                                "switches as apic#<domain>\\<username>.")
+            self.domain = ui.input("Login domain", value="" if kind == "apic" and is_default_domain(saved_domain) else saved_domain
+                                   ).props("outlined").classes("w-full")
+            if self.use_default_domain is not None:
+                self.domain.bind_visibility_from(self.use_default_domain, "value", backward=lambda value: not value)
             self.username = ui.input("Username", value=self.existing.get("username", self.inherited.get("username", ""))).props("outlined autocomplete=off").classes("w-full")
             self.password = ui.input("Password", password=True, password_toggle_button=True).props("outlined autocomplete=new-password").classes("w-full")
             if kind == "dashboard":
@@ -483,8 +492,14 @@ class InventoryCredentials:
     def values(self, target_changed=False):
         if self.override is not None and not self.override.value:
             return None
+        domain = self.domain.value or "local"
+        if self.use_default_domain is not None:
+            if self.use_default_domain.value:
+                domain = "local"
+            elif is_default_domain(self.domain.value):
+                raise ValueError("Enter the login domain, or select the default login domain")
         values = profile_credential_values(self.existing or self.inherited, self.username.value or "", self.password.value or "",
-                                           self.rescue.value or "" if self.rescue else "", target_changed, domain=self.domain.value or "local")
+                                           self.rescue.value or "" if self.rescue else "", target_changed, domain=domain)
         if not values:
             raise ValueError("Enter credentials, or disable the server override to use shared credentials")
         return values
@@ -511,7 +526,9 @@ class InventoryCredentials:
         STORE.forget_credentials(owner(), self.scope)
         self.existing.clear()
         self.username.value = ""
-        self.domain.value = "local"
+        self.domain.value = "" if self.use_default_domain is not None else "local"
+        if self.use_default_domain is not None:
+            self.use_default_domain.value = True
         self.clear()
         self.status.text = "No credentials saved for your account"
         if self.on_save:
@@ -528,7 +545,10 @@ def saved_credentials(kind: str, profile_id: str, tab: str) -> dict:
 def inventory_rows(kind: str) -> list[dict]:
     account = owner()
     profiles = STORE.apics() if kind == "apic" else STORE.dashboards()
-    return [{**profile, "login_domain": STORE.effective_credentials(account, kind, profile["id"]).get("domain", profile["domain"])}
+    def shown(domain):
+        return "Default" if kind == "apic" and is_default_domain(domain) else domain
+
+    return [{**profile, "login_domain": shown(STORE.effective_credentials(account, kind, profile["id"]).get("domain", profile["domain"]))}
             for profile in profiles]
 
 
@@ -2523,7 +2543,7 @@ def aci_puv_panel(apic_selector):
                 raise ValueError("Script timeout must be a whole number of seconds")
             directory = output_directory() / "puv" / uuid4().hex
             script_run = aci_puv.PuvRun(
-                urlsplit("https://" + profile["address"]).hostname or "", aci_login_username(values["username"], values["domain"]),
+                urlsplit("https://" + profile["address"]).hostname or "", aci_ssh_username(values["username"], values["domain"]),
                 aci_puv.script_username(values["username"], values["domain"]), values["password"],
                 target.value or "", bool(api_only.value), int(timeout), directory)
             if not await confirm(f"Copy the pre-upgrade script to {aci_puv.REMOTE_DIR} on {profile['name']} and run it "

@@ -316,10 +316,26 @@ def parse_interface_brief(text: str) -> list[dict]:
     return rows
 
 
+def is_default_domain(domain: str | None) -> bool:
+    """The APIC's default login domain is stored as "local" (or blank): no domain prefix is sent."""
+    return not domain or domain.strip().casefold() == "local"
+
+
 def aci_login_username(username: str, domain: str = "local") -> str:
-    if not domain or domain.casefold() == "local" or username.startswith("apic:"):
+    """REST login name: <user> for the default domain, otherwise apic:<domain>\\<user>."""
+    if is_default_domain(domain) or username.startswith(("apic:", "apic#")):
         return username
     return f"apic:{domain}\\{username}"
+
+
+def aci_ssh_username(username: str, domain: str = "local") -> str:
+    """SSH login name for APICs and nodes: <user> for the default domain, otherwise apic#<domain>\\<user>.
+
+    The doubled backslash people type in a shell (ssh 'apic#dom\\\\user'@host) reaches the server as one backslash.
+    """
+    if is_default_domain(domain) or username.startswith(("apic:", "apic#")):
+        return username
+    return f"apic#{domain}\\{username}"
 
 
 def fqdn(host: str, dns_domain: str = "") -> str:

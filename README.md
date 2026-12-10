@@ -97,8 +97,11 @@ Existing per-server accounts remain server overrides. Setting a new shared
 default does not silently replace those accounts; disable the relevant override
 to inherit the default. Changing a profile address or TLS setting
 invalidates its server-specific saved credentials, not the user's shared default.
-Remote ACI domains use the `apic:<domain>\\<username>` login format; local usernames
-remain unqualified. Login domain is part of the shared credentials or that user's
+Each APIC credential set has a **Use the default login domain** checkbox (checked by default; older saved
+`local` domains count as default). Default logins send just `<username>`. For another domain, the APIC REST login
+uses `apic:<domain>\<username>` and SSH to the APIC and its switches uses `apic#<domain>\<username>` (one
+backslash on the wire; the doubled backslash typed in a shell is only escaping). The same SSH login is used for
+ACI / Switch Validations captures and ACI / APIC Checks. Login domain is part of the shared credentials or that user's
 explicit server override, not a separate global profile setting.
 
 The APIC inventory is shared by all authenticated operators. Each account's
