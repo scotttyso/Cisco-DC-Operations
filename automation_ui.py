@@ -38,7 +38,8 @@ from nxos_jobs import NXJob, nd_switch_selection
 from nd_interfaces import InterfaceDescriptions, filter_interface_rows, nd_helpers, validate_description
 from nd_telemetry import TelemetryPush, push_plans, selected_switches, telemetry_selection, validate_switch_username
 from interface_description_table import InterfaceDescriptionTable
-from release_updates import installed_version, install_instructions, latest_release
+from release_updates import (installed_version, install_instructions, latest_release, latest_update_log,
+                             request_update, updater_available)
 from secure_profiles import ProfileStore, normalize_apic, profile_credential_values
 
 
@@ -372,15 +373,72 @@ def updates_dialog():
                     ui.link("View release notes on GitHub", release["url"], new_tab=True)
                     ui.label(release["notes"][:12000]).classes("w-full")
                     if current != release["tag"]:
-                        ui.label("After reviewing the release, sign in to the server CLI, "
-                                 "finish active jobs, and back up the data and vault key separately before installing.").classes("muted")
-                        ui.code(install_instructions(release["tag"]), language="bash").classes("w-full")
+                        if updater_available():
+                            ui.label("Installing stops the automation UI for a few minutes, backs up code, state, and "
+                                     "the vault key, installs the release, and restarts the service. Finish all running "
+                                     "jobs first and keep a separate copy of the vault key backup.").classes("muted")
+                            ui.button(f"Install {release['tag']} now", icon="system_update_alt",
+                                      on_click=lambda tag=release["tag"]: install_update(tag))
+                            with ui.expansion("Or install from the server CLI", icon="terminal").classes("w-full"):
+                                ui.code(install_instructions(release["tag"]), language="bash").classes("w-full")
+                        else:
+                            ui.label("This server was installed before UI updates were available or is not a standard "
+                                     "install. Sign in to the server CLI, finish active jobs, and back up the data and "
+                                     "vault key separately before installing. The next CLI update enables this button."
+                                     ).classes("muted")
+                            ui.code(install_instructions(release["tag"]), language="bash").classes("w-full")
             except (ValueError, requests.RequestException) as error:
                 status.text = str(error)
             except Exception:
                 status.text = "Unable to check GitHub releases; verify server connectivity and try again."
             finally:
                 check_button.enable()
+
+        async def install_update(tag: str):
+            try:
+                actor = owner()
+            except ValueError:
+                return
+            if STORE.user(actor).get("role") != "admin":
+                ui.notify("Administrator access is required to install updates", type="negative")
+                return
+            with ui.dialog() as confirm, ui.card().classes("dialog").style("width: min(560px, 94vw)"):
+                ui.label(f"Install {tag}").classes("section-title")
+                ui.label("The automation UI stops during the update; everyone signed in is disconnected and any "
+                         "unsaved edits or running jobs are lost. Type UPDATE to continue.").classes("text-sm")
+                typed = ui.input("Confirmation").props("outlined dense autofocus").classes("w-full")
+                with ui.row().classes("w-full justify-end"):
+                    ui.button("Cancel", on_click=lambda: confirm.submit(False)).props("flat")
+                    ui.button("Install", icon="system_update_alt", color="negative",
+                              on_click=lambda: confirm.submit((typed.value or "").strip() == "UPDATE"))
+            if not await confirm:
+                return
+            previous = latest_update_log()[0]
+            try:
+                await run.io_bound(request_update, tag, actor)
+            except (OSError, ValueError) as error:
+                ui.notify(f"Could not request the update: {error}", type="negative", multi_line=True)
+                return
+            status.text = (f"Update to {tag} requested. The UI restarts during the update and this page reconnects "
+                           "when it is back; the log stays available under Last update log.")
+            result.clear()
+            shown = {"size": 0}
+            prefix = f"update-{tag.replace('.', '_')}-"
+
+            def follow():
+                name, text = latest_update_log()
+                if name != previous and name.startswith(prefix) and len(text) > shown["size"]:
+                    progress.push(text[shown["size"]:].rstrip("\n"))
+                    shown["size"] = len(text)
+
+            with result:
+                progress = ui.log(max_lines=2000).classes("w-full")
+                ui.timer(2.0, follow)
+
+        name, text = latest_update_log()
+        if name:
+            with ui.expansion(f"Last update log ({name})", icon="history").classes("w-full"):
+                ui.code(text[-20000:] or "(empty)", language="text").classes("w-full")
 
         with ui.row().classes("w-full justify-end"):
             ui.button("Close", on_click=dialog.close).props("flat")

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -26,6 +27,9 @@ APP = Path("/opt/cisco-dc-automation")
 STATE = Path("/var/lib/cisco-dc-automation")
 KEY = Path("/var/lib/cisco-dc-automation-key")
 ENV_FILE = Path("/etc/cisco-dc-automation/service.env")
+REQUEST_FILE = STATE / "update-request"
+LOG_DIR = Path("/var/log/cisco-dc-update")
+KEPT_LOGS = 20
 REPOSITORY = "https://github.com/scotttyso/Cisco-DC-Operations"
 TAG_PATTERN = re.compile(r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?")
 REQUIRED_FILES = (
@@ -160,6 +164,8 @@ def make_backups(directory: Path) -> None:
         Path("/etc/systemd/system") / (SERVICE + ".d"),
         Path("/etc/cisco-dc-automation"), Path("/etc/nginx"),
         Path("/usr/local/sbin/cisco-dc-update"),
+        Path("/etc/systemd/system/cisco-dc-update-request.path"),
+        Path("/etc/systemd/system/cisco-dc-update-request.service"),
     ) if path.exists()]
     if config:
         run("tar", "--acls", "--xattrs", "-czf", str(directory / "configuration.tar.gz"),
@@ -213,9 +219,55 @@ def install_update(source: Path, backup: Path) -> None:
                                    "and inspect the journal before recovery") from error
 
 
+def take_request(path: Path = REQUEST_FILE) -> str:
+    """Consume a WebUI update request. The file sits in a directory owned by the service account, so it is
+    untrusted: read it without following links, bound its size, and accept only a release tag."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+                raise ValueError("Update request is not a small regular file")
+            data = os.read(descriptor, 4096)
+        finally:
+            os.close(descriptor)
+    finally:
+        path.unlink(missing_ok=True)
+    try:
+        request = json.loads(data.decode("utf-8"))
+        version = request["version"]
+        requester = str(request.get("requested_by", ""))[:64]
+    except (UnicodeDecodeError, ValueError, KeyError, TypeError):
+        raise ValueError("Update request is malformed") from None
+    if not isinstance(version, str) or not TAG_PATTERN.fullmatch(version):
+        raise ValueError("Update request does not name a release tag")
+    print(f"Update to {version} requested from the WebUI by {requester!r}", flush=True)
+    return version
+
+
+def redirect_output(version: str) -> Path:
+    """Send updater output to a log file the WebUI can show after it restarts."""
+    LOG_DIR.mkdir(mode=0o755, exist_ok=True)
+    LOG_DIR.chmod(0o755)
+    name = f"update-{version.replace('.', '_')}-{time.strftime('%Y%m%d%H%M%S')}.log"
+    descriptor = os.open(LOG_DIR / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    os.fchmod(descriptor, 0o644)
+    for old in sorted(LOG_DIR.glob("update-*.log"), key=lambda path: path.stat().st_mtime)[:-KEPT_LOGS]:
+        old.unlink(missing_ok=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.dup2(descriptor, 1)
+    os.dup2(descriptor, 2)
+    os.close(descriptor)
+    sys.stdout.reconfigure(line_buffering=True)
+    return LOG_DIR / name
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--process-request", action="store_true",
+                        help="Install the release requested from the WebUI (used by cisco-dc-update-request.service)")
     source.add_argument("--version", help="Published release tag, e.g. v0.1.2")
     source.add_argument("--archive", type=Path, help="Approved local .tar.gz source bundle")
     parser.add_argument("--checksum", type=Path, help="Local checksum file (default: ARCHIVE.sha256)")
@@ -236,6 +288,14 @@ def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)
     os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
     try:
+        if args.process_request:
+            try:
+                args.version = take_request()
+            except (OSError, ValueError) as error:
+                print(f"ERROR: Ignored update request: {error}", file=sys.stderr)
+                return 1
+            args.yes = True
+            print(f"Update log: {redirect_output(args.version)}", flush=True)
         descriptor = os.open("/run/lock/cisco-dc-update.lock",
                              os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         with os.fdopen(descriptor, "r+") as lock:

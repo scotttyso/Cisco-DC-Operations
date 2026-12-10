@@ -15,6 +15,7 @@ SOURCE_FILES = (
     "nxos-scripts/nd_stage_nexus_updates.py",
     "nxos-scripts/nxos_bootflash_stage.py", "automation-appliance/install.sh", "automation-appliance/update.py",
     "automation-appliance/cisco-dc-automation.service", "automation-appliance/nginx-cisco-dc.conf",
+    "automation-appliance/cisco-dc-update-request.path", "automation-appliance/cisco-dc-update-request.service",
     "automation-appliance/files/cisco-dc-config.py", "automation-appliance/files/cisco-dc-firstboot.service",
 )
 

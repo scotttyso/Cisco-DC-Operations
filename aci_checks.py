@@ -283,7 +283,9 @@ def _isis_signature(output: str) -> dict | None:
     return {key: {"state": ", ".join(sorted(states))} for key, states in adjacencies.items()} if found_header else None
 
 
-def _mac_table_signature(output: str) -> dict | None:
+def _mac_table_signature(output: str, channel_output: dict | None = None) -> dict | None:
+    channels = (_port_channels(channel_output.get("output", ""))
+                if channel_output and channel_output.get("status") == "OK" else None) or {}
     lines = output.splitlines()
     for index, line in enumerate(lines):
         if "MAC Address" not in line or "Ports/SWID.SSID.LID" not in line:
@@ -300,6 +302,10 @@ def _mac_table_signature(output: str) -> dict | None:
             if mac_index is None or len(values[mac_index + 1:]) != 5:
                 raise ValueError(f"Cannot parse MAC table row: {row.strip()}")
             mac, port = values[mac_index].lower(), values[-1].lower()
+            channel = re.fullmatch(r"po(\d+)", port) and channels.get(port[2:])
+            if channel and channel["members"]:
+                # Port-channel IDs can change across reboots; the physical members do not.
+                port = "members " + ", ".join(sorted(channel["members"]))
             endpoints[f"MAC {mac} on {port}"] = {"port": port}
         return endpoints
     return None
@@ -466,20 +472,22 @@ def compare_snapshots(baseline: dict, current: dict) -> list[dict]:
                     "show module": _module_signature,
                     "show port-channel summary": _port_channel_signature,
                     "show isis adjacency vrf all": _isis_signature,
-                    LEGACY_MAC_COMMAND: _mac_table_signature,
                     MAC_QUERY: _mac_query_signature,
                     ISIS_QUERY: _isis_query_signature,
                 }.get(command)
                 before_text, after_text = pre["output"], post["output"]
                 mapping_error = ""
                 before_signature = after_signature = None
+                channel_commands = (previous.get("commands", {}), entry["commands"])
                 try:
-                    before_signature = normalizer(before_text) if normalizer else None
+                    before_signature = (_mac_table_signature(before_text, channel_commands[0].get("show port-channel summary"))
+                                        if command == LEGACY_MAC_COMMAND else normalizer(before_text) if normalizer else None)
                 except ValueError as error:
                     state, mapping_error = "NO_BASELINE", f"Invalid PRE output: {error}"
                 if not mapping_error:
                     try:
-                        after_signature = normalizer(after_text) if normalizer else None
+                        after_signature = (_mac_table_signature(after_text, channel_commands[1].get("show port-channel summary"))
+                                           if command == LEGACY_MAC_COMMAND else normalizer(after_text) if normalizer else None)
                     except ValueError as error:
                         state, mapping_error = "ERROR", f"Invalid POST output: {error}"
                 if command == "show vpc":

@@ -301,8 +301,10 @@ state. Reset a lost WebUI password by rerunning step 4 for the existing username
 ### Recommended: Administrator Updater
 
 New installations install `automation-appliance/update.py` as
-`/usr/local/sbin/cisco-dc-update`. Finish **all active jobs** and run it from an
-administrator shell, not from the WebUI:
+`/usr/local/sbin/cisco-dc-update`. Finish **all active jobs**. An administrator can
+install a published release from **Software updates** in the WebUI (this requires
+the `cisco-dc-update-request.path` unit installed by the same installer; the first
+update after upgrading from an older release must use the CLI). The CLI form is:
 
 ```bash
 # Replace v0.1.2 with an actual published release containing your desired changes.

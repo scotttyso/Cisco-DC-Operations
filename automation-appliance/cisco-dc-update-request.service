@@ -1,0 +1,9 @@
+[Unit]
+Description=Install the Cisco DC Operations release requested from the WebUI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cisco-dc-update --process-request
+TimeoutStartSec=1h

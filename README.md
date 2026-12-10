@@ -278,6 +278,10 @@ physical members, ignoring vPC IDs and port-channel renumbering. Status,
 consistency, reason (including wrapped lines), and active VLANs are compared;
 global/peer-link output is also retained in the comparison. An unavailable or
 ambiguous physical-member mapping is an **ERROR**, not a guessed match.
+`show mac address-table dynamic | egrep -v tun` likewise resolves `poN` ports to
+their physical members using each capture's `show port-channel summary`, so
+port-channel renumbering after a reboot is not reported as a MAC move. If a
+capture has no usable port-channel summary, the raw `poN` name is compared.
 Include both commands in custom leaf command lists for this comparison.
 Other commands use whitespace-trimmed,
 order-sensitive text diffs. **REVIEW** means output changed, not necessarily that

@@ -14,6 +14,12 @@ SCRIPTS_DIR=${PROJECT_DIR}/nxos-scripts
 APP_DIR=/opt/cisco-dc-automation
 SERVICE_USER=cisco-dc-automation
 
+for unit in cisco-dc-update-request.path cisco-dc-update-request.service; do
+    if [[ ! -f "${PROJECT_DIR}/automation-appliance/${unit}" ]]; then
+        printf 'Missing systemd unit: %s\n' "${unit}" >&2
+        exit 1
+    fi
+done
 for script in nd_stage_nexus_updates.py nxos_bootflash_stage.py; do
     if [[ ! -f "${SCRIPTS_DIR}/${script}" ]]; then
         printf 'Missing staging script: %s/%s\n' "${SCRIPTS_DIR}" "${script}" >&2
@@ -41,5 +47,11 @@ python3 -m venv "${APP_DIR}/.venv"
 chmod -R a+rX "${APP_DIR}/.venv"
 install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0700 /var/lib/cisco-dc-automation /var/lib/cisco-dc-automation-key
 install -m 0644 "${PROJECT_DIR}/automation-appliance/cisco-dc-automation.service" /etc/systemd/system/
+install -m 0644 "${PROJECT_DIR}/automation-appliance/cisco-dc-update-request.path" \
+    "${PROJECT_DIR}/automation-appliance/cisco-dc-update-request.service" /etc/systemd/system/
+install -d -m 0755 /var/log/cisco-dc-update
 systemctl daemon-reload
+# Lets the admin WebUI request an update without sudo; the root updater validates every request.
+systemctl enable cisco-dc-update-request.path
+systemctl start cisco-dc-update-request.path
 printf '%s\n' 'Installed. Create a WebUI account and configure HTTPS using automation-appliance/README.md before enabling the service.'

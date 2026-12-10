@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from secure_profiles import ProfileStore, normalize_apic, profile_credential_values
 import aci_ifstatus_common as common
 from oidc_auth import OIDCLoginError, create_oidc_client, role_from_claims, validate_oidc_config
+import release_updates
 from release_updates import RELEASES_API, install_instructions, latest_release, release_details
 from aci_checks import (capture_snapshot, compare_snapshots, delete_old_snapshots, filter_results,
                         load_snapshots, save_snapshot, select_leaves, snapshot_results, summarize_results)
@@ -763,6 +764,31 @@ class UpdaterTests(unittest.TestCase):
                            check=True, umask=0o077)
             self.assertEqual(next((fresh / "lib").glob("python*/site-packages")).stat().st_mode & 0o777,
                              0o755)
+
+    def test_webui_update_request_is_validated_and_always_consumed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request = Path(directory) / "update-request"
+            with patch.object(release_updates, "REQUEST_FILE", request):
+                release_updates.request_update("v1.2.3", "admin")
+                with self.assertRaisesRegex(ValueError, "already"):
+                    release_updates.request_update("v1.2.4", "admin")
+                with self.assertRaises(ValueError):
+                    release_updates.request_update("main", "admin")
+            self.assertEqual([path.name for path in Path(directory).iterdir()], ["update-request"])
+            self.assertEqual(self.updater.take_request(request), "v1.2.3")
+            self.assertFalse(request.exists())
+            for content in ('{"version": "main"}', '{"version": ["v1.2.3"]}', "not json", "x" * 5000):
+                with self.subTest(content=content[:20]):
+                    request.write_text(content)
+                    with self.assertRaises(ValueError):
+                        self.updater.take_request(request)
+                    self.assertFalse(request.exists())
+            target = Path(directory) / "target"
+            target.write_text('{"version": "v1.2.3"}')
+            request.symlink_to(target)
+            with self.assertRaises(OSError):
+                self.updater.take_request(request)
+            self.assertFalse(request.is_symlink())
 
     def test_bundled_source_extracts_and_checksums_are_verified(self):
         packaging = appliance_module("dc_package_update", "scripts/package_source.py")
@@ -2314,6 +2340,23 @@ class ACICommandComparisonTests(unittest.TestCase):
         self.assertEqual(self.compare_outputs({command: before}, {command: header})[command]["state"], "REVIEW")
         malformed = header + "* 110 6026.aa8e.bff8 dynamic\n"
         self.assertEqual(self.compare_outputs({command: before}, {command: malformed})[command]["state"], "ERROR")
+
+    def test_mac_table_ignores_port_channel_renumbering_using_physical_members(self):
+        header = ("   VLAN     MAC Address      Type      age     Secure NTFY Ports/SWID.SSID.LID\n"
+                  "---------+-----------------+--------+---------+------+----+------------------\n")
+        row = "* 110      0000.0c9f.fb49    dynamic      -       F    F    {}\n"
+        channels = "Group Port-       Type     Protocol  Member Ports\n      Channel\n{}"
+        summary = "show port-channel summary"
+        command = common.LEGACY_MAC_COMMAND
+        before = {command: header + row.format("po4"),
+                  summary: channels.format("4     Po4(SU)     Eth      LACP      Eth1/26(P)\n")}
+        after = {command: header + row.format("po1"),
+                 summary: channels.format("1     Po1(SU)     Eth      LACP      Eth1/26(P)\n")}
+        self.assertEqual(self.compare_outputs(before, after)[command]["state"], "MATCH")
+        moved = {**after, summary: after[summary].replace("Eth1/26", "Eth1/27")}
+        self.assertEqual(self.compare_outputs(before, moved)[command]["state"], "REVIEW")
+        without_summary = {command: after[command]}
+        self.assertEqual(self.compare_outputs({command: before[command]}, without_summary)[command]["state"], "REVIEW")
 
     @staticmethod
     def query_output(class_name, attributes):

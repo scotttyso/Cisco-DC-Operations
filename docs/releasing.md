@@ -29,11 +29,16 @@ workflow succeeds and the release contains both
 
 An administrator can open **Account settings → Check for software updates** to
 check the latest public GitHub release and read its release notes. If a newer
-version is available, the dialog provides a version-specific
-`sudo /usr/local/sbin/cisco-dc-update --version vX.Y.Z` command. The updater
-downloads and verifies the archive/checksum, confirms the outage, backs up
-code/state/key, installs, and checks service readiness. This is deliberately not an in-app code installer: the
-WebUI service has no sudo access and cannot write the root-owned application.
+version is available and the server has the update-request path unit, the dialog
+offers **Install**; after typing `UPDATE` the WebUI writes a validated release-tag
+request file. It never gets root: the root-owned `cisco-dc-update-request.path`
+unit runs `cisco-dc-update --process-request`, which re-validates the tag, downloads
+and verifies the archive/checksum, backs up code/state/key, installs, and checks
+service readiness. Progress is shown after the UI restarts under **Last update log**
+(`/var/log/cisco-dc-update/`). Servers installed before this feature, or without the
+path unit, show the version-specific
+`sudo /usr/local/sbin/cisco-dc-update --version vX.Y.Z` command instead; run it once
+to install the path unit.
 
 On the server, an administrator should finish active jobs, back up application
 state and the vault key separately under their backup policy, then run the

@@ -162,8 +162,14 @@ For a complete Ubuntu 26.04 bare-metal or Ubuntu VM procedure, follow the
 deployment types use HTTPS on port 443, with the application backend accessible
 only on loopback. The Rocky Packer VM already uses this arrangement.
 
-For versioned releases, use the admin WebUI to check release notes and obtain
-the administrator updater command; the WebUI service does not have sudo.
+For versioned releases, an administrator can use **Software updates** in the WebUI
+to check release notes and click **Install**. The WebUI service itself has no sudo:
+it only writes a release-tag request file that the root-owned
+`cisco-dc-update-request.path` unit picks up and hands to
+`cisco-dc-update --process-request`, which validates the tag, checksum, and
+installation exactly like the CLI. Output is kept in `/var/log/cisco-dc-update/`.
+Installs made before this feature must be updated once from the CLI (the
+dialog shows the command); that update installs the path unit.
 The installer installs `/usr/local/sbin/cisco-dc-update`, which accepts
 `--version vX.Y.Z` or `--archive /path/to/source.tar.gz` with a SHA-256 checksum.
 It backs up code/state/key and validates service readiness. Follow the
