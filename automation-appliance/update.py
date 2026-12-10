@@ -37,6 +37,8 @@ REQUIRED_FILES = (
     "aci_ifstatus_common.py", "aci_leaf_ifstatus_pre.py", "aci_leaf_ifstatus_post.py",
     "secure_profiles.py", "oidc_auth.py", "release_updates.py", "nxos_jobs.py",
     "nd_interfaces.py", "nd_telemetry.py", "interface_description_table.py", "interface_description_table.js",
+    "aci_puv.py", "aci-scripts/aci-preupgrade-validation-script.py", "aci-scripts/PUV_VERSION",
+    "docs/ui/index.md",
     "nxos-scripts/nd_stage_nexus_updates.py", "nxos-scripts/nxos_bootflash_stage.py",
     "automation-appliance/install.sh", "automation-appliance/cisco-dc-automation.service",
 )

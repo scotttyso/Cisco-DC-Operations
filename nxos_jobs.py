@@ -17,9 +17,26 @@ SCRIPTS_DIR = Path(os.environ.get("DC_NXOS_SCRIPTS_DIR",
 SCRIPT_NAMES = {"nd": "nd_stage_nexus_updates.py", "bootflash": "nxos_bootflash_stage.py"}
 
 
-def nd_switch_selection(mode: str, devices: str = "", groups: list[dict] | None = None) -> dict:
-    def hosts(value: str) -> list[str]:
-        return list(dict.fromkeys(value.replace(",", " ").split()))
+def nd_image_selections(entries: list[dict]) -> dict:
+    """One chosen NX-OS image per switch model and running version, from the UI's image menus."""
+    selections = []
+    seen = set()
+    for entry in entries:
+        key = (entry["model"].strip().upper(), entry["version"].strip())
+        if key in seen:
+            raise ValueError(f"Duplicate image selection for {entry['model']} {entry['version']}")
+        seen.add(key)
+        if entry.get("image"):
+            selections.append({"model": entry["model"], "version": entry["version"], "image": entry["image"]})
+    if not selections:
+        raise ValueError("Select an upgrade image for at least one model and software version")
+    return {"image_selections": selections}
+
+
+def nd_switch_selection(mode: str, devices: str | list = "", groups: list[dict] | None = None) -> dict:
+    def hosts(value: str | list) -> list[str]:
+        values = value.replace(",", " ").split() if isinstance(value, str) else [str(item).strip() for item in value]
+        return list(dict.fromkeys(item for item in values if item))
 
     if mode == "per_switch":
         selected = hosts(devices)

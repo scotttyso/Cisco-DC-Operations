@@ -121,18 +121,41 @@ class InterfaceDescriptions:
     def close(self) -> None:
         self.client.session.close()
 
+    def _inventory(self) -> list:
+        helpers = nd_helpers()
+        return helpers["load_switches"](self.client.request("GET", helpers["SWITCHES"]))
+
+    @staticmethod
+    def _row(switch) -> dict:
+        return {"serial": switch.serial, "name": switch.name, "address": switch.address, "fabric": switch.fabric,
+                "model": switch.model, "version": switch.version, "is_vpc": switch.is_vpc}
+
     def switches(self) -> list[dict]:
-        switches = nd_helpers()["load_switches"](self.client.request("GET", nd_helpers()["SWITCHES"]))
-        return [{"serial": switch.serial, "name": switch.name, "address": switch.address,
-                 "fabric": switch.fabric} for switch in switches]
+        return [self._row(switch) for switch in self._inventory()]
 
     def update_groups(self) -> tuple[list[dict], list[dict]]:
+        switches = self._inventory()
+        groups = nd_helpers()["load_existing_groups"](self.client, switches)
+        return groups, [self._row(switch) for switch in switches]
+
+    def models(self) -> list[dict]:
+        """Distinct NX-OS switch models in ND inventory with how many switches use each."""
         helpers = nd_helpers()
-        switches = helpers["load_switches"](self.client.request("GET", helpers["SWITCHES"]))
-        groups = helpers["load_existing_groups"](self.client, switches)
-        inventory = [{"serial": switch.serial, "name": switch.name, "address": switch.address,
-                      "fabric": switch.fabric} for switch in switches]
-        return groups, inventory
+        switches = helpers["load_switches"](helpers["fetch_all"](self.client, helpers["INVENTORY"], "switches"))
+        counts = {}
+        for switch in switches:
+            if switch.model:
+                key = switch.model.strip().upper()
+                counts[key] = counts.get(key, 0) + 1
+        return [{"model": model, "count": count} for model, count in sorted(counts.items())]
+
+    def staging_inventory(self) -> dict:
+        """Switch models/running versions, stageable images, and existing update groups for the staging page."""
+        helpers = nd_helpers()
+        switches = helpers["load_switches"](helpers["fetch_all"](self.client, helpers["INVENTORY"], "switches"))
+        images = helpers["eligible_images"](helpers["fetch_all"](self.client, helpers["IMAGES"], "uploadedImages"))
+        return {"switches": [self._row(switch) for switch in switches], "images": images,
+                "groups": helpers["load_existing_groups"](self.client, switches)}
 
     def interfaces(self, fabric: str, serial: str) -> list[dict]:
         payload = self.client.request("GET", interface_path(fabric, serial))

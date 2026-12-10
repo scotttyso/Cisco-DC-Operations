@@ -1,10 +1,12 @@
 import ast
 import asyncio
+import contextlib
 import importlib.util
 import inspect
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
 import subprocess
@@ -397,10 +399,10 @@ class NavigationTests(unittest.TestCase):
                   if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                   and isinstance(node.func.value, ast.Name) and node.func.value.id == "ui"
                   and node.func.attr == "tab" and node.args]
-        self.assertEqual(labels, ["APICs", "Nexus Dashboards", "Operations", "Upgrades"])
+        self.assertEqual(labels, ["APICs", "Documentation", "Nexus Dashboards", "Operations", "Upgrades"])
         self.assertEqual(labels, sorted(labels, key=str.casefold))
         self.assertEqual({entry[0] for entry in automation_ui.UPGRADE_CATALOG.values()},
-                         {"ACI Checks", "NX-OS / ND Staging", "NX-OS / Bootflash"})
+                         {"ACI / APIC Checks", "ACI / Switch Validations", "NX-OS / Upgrade Staging", "NX-OS / Bootflash"})
         self.assertTrue(all(callable(entry[1]) for entry in automation_ui.UPGRADE_CATALOG.values()))
 
 
@@ -1082,7 +1084,7 @@ class NXJobTests(unittest.TestCase):
         sessions, calls = [], []
         active = peak = 0
 
-        def apply(worker, plan, selected_checks, additions, pre_report):
+        def apply(worker, plan, selected_checks, additions, pre_report, execution="serial"):
             nonlocal active, peak
             with lock:
                 sessions.append(worker.session)
@@ -1198,7 +1200,7 @@ class NXJobTests(unittest.TestCase):
                 def request(method, path, payload=None):
                     nonlocal reads
                     self.assertEqual(method, "GET")
-                    if path == helpers["SWITCHES"]:
+                    if path == helpers["INVENTORY"]:
                         return []
                     if path == helpers["IMAGES"]:
                         return images
@@ -1307,7 +1309,7 @@ class NXJobTests(unittest.TestCase):
 
                 def request(method, path, payload=None):
                     self.assertEqual(method, "GET")
-                    if path == helpers["SWITCHES"]:
+                    if path == helpers["INVENTORY"]:
                         return []
                     if path == helpers["IMAGES"]:
                         return images
@@ -1381,13 +1383,10 @@ class NXJobTests(unittest.TestCase):
             helpers["select_image"]([dict(image, imagePresent="Missing")], switch, "10.6.4")
         self.assertEqual(helpers["select_image"]([image, image], switch, "10.6.4"), image["imageName"])
 
-    def test_image_mapping_editor_and_cli_validation(self):
-        from automation_ui import nd_image_mappings_yaml
+    def test_image_mapping_cli_validation(self):
         from nd_interfaces import nd_helpers
         helpers = nd_helpers()
-        text = 'image_mappings:\n  "9.3.16": nxos.9.3.16.bin\n'
-        document = nd_image_mappings_yaml(text)
-        self.assertEqual(nd_image_mappings_yaml("image_mappings: {}"), {"image_mappings": {}})
+        document = {"image_mappings": {"9.3.16": "nxos.9.3.16.bin"}}
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "input.yaml"
             config.write_text(yaml.safe_dump({"nexus_dashboard": {"host": "nd.example.test"}, **document}))
@@ -1395,10 +1394,6 @@ class NXJobTests(unittest.TestCase):
             self.assertEqual(args.image_mappings, document["image_mappings"])
             args = helpers["parse_args"](["--nd-url", "nd.example.test"])
             self.assertEqual(args.image_mappings, {})
-        for text in ("", "[", "image_mappings: null", "image_mappings: []", "other: {}",
-                     "image_mappings: {}\nother: {}"):
-            with self.subTest(text=text), self.assertRaises(ValueError):
-                nd_image_mappings_yaml(text)
         for invalid in (None, [], {10.6: "nxos.bin"}, {"bad": "nxos.bin"},
                         {"10.6.4": None}, {"10.6.4": ""}, {"10.6.4": "../nxos.bin"},
                         {"10.6.4": "/tmp/nxos.bin"}, {"10.6.4": "nxos.bin;cmd"},
@@ -1417,9 +1412,9 @@ class NXJobTests(unittest.TestCase):
 
         def request(method, path, payload=None):
             self.assertEqual(method, "GET")
-            if path == helpers["SWITCHES"]:
-                return [{"switchId": "S1", "switchName": "leaf", "switchModel": "N9K-C93180YC-EX",
-                         "switchVersion": "9.3(8)", "switchPlatform": "n9k", "fabricName": "F1"}]
+            if path == helpers["INVENTORY"]:
+                return {"switches": [{"serialNumber": "S1", "hostname": "leaf", "model": "N9K-C93180YC-EX",
+                                      "softwareVersion": "9.3(8)", "fabricName": "F1", "fabricType": "classicLan"}]}
             if path == helpers["IMAGES"]:
                 return [{"imageName": filename, "releaseVersion": "9.3.16", "platform": "n9k",
                          "imageSubType": "nx-os", "imagePresent": "Verified"}
@@ -1519,14 +1514,10 @@ class NXJobTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "OSPF_state"):
             helpers["load_check_catalog"](client)
 
-    def test_upgrade_rules_editor_validates_and_replaces_defaults(self):
-        from automation_ui import nd_upgrade_rules_yaml
+    def test_upgrade_rules_validate_and_replace_defaults(self):
         from nd_interfaces import nd_helpers
-        config = nd_upgrade_rules_yaml("""upgrade_rules:
-  - models: ["N9K-C93240YC-FX2"]
-    source_version: "10.6"
-    target_version: "10.6.4"
-""")
+        config = {"upgrade_rules": [{"models": ["N9K-C93240YC-FX2"], "source_version": "10.6",
+                                     "target_version": "10.6.4"}]}
         helpers = nd_helpers()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "input.yaml"
@@ -1539,21 +1530,19 @@ class NXJobTests(unittest.TestCase):
         switch = helpers["Switch"]("S2", "other", "", "N9K-C93240YC-FX2",
                                     "10.3(8)", "n9k", "", "", "F1")
         self.assertIsNone(helpers["target_for"](switch, args.upgrade_rules))
-        for text in ("", "[", "upgrade_rules: []", "upgrade_rules: null",
-                     "switches: {}", "upgrade_rules: []\nother: true",
-                     "upgrade_rules:\n- models: ['*']\n  source_version: 10.6\n  target_version: '10.6.4'"):
-            with self.subTest(text=text), self.assertRaises(ValueError):
-                nd_upgrade_rules_yaml(text)
+        for invalid in (None, [], "rules", [{"models": ["*"], "source_version": "10.6", "target_version": "10.6.4",
+                                            "other": True}],
+                        [{"models": ["*"], "source_version": 10.6, "target_version": "10.6.4"}]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                helpers["load_upgrade_rules"](invalid)
 
-    def test_legacy_i_train_target_passes_ui_cli_and_exact_image_selection(self):
-        from automation_ui import nd_image_mappings_yaml, nd_upgrade_rules_yaml
+    def test_legacy_i_train_target_passes_cli_and_exact_image_selection(self):
         from nd_interfaces import nd_helpers
         helpers = nd_helpers()
         target = "7.0.3.I7.10"
         name = "nxos.7.0.3.I7.10.bin"
-        rules = nd_upgrade_rules_yaml(
-            f"upgrade_rules:\n- models: ['*']\n  source_version: '7.0'\n  target_version: '{target}'")
-        mappings = nd_image_mappings_yaml(f"image_mappings:\n  '{target}': {name}")
+        rules = {"upgrade_rules": [{"models": ["*"], "source_version": "7.0", "target_version": target}]}
+        mappings = {"image_mappings": {target: name}}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "input.yaml"
             path.write_text(yaml.safe_dump({"nexus_dashboard": {"host": "nd.example.test"}, **rules, **mappings}))
@@ -1601,6 +1590,157 @@ class NXJobTests(unittest.TestCase):
                 nd_switch_selection("named", groups=groups)
         self.assertEqual(nd_switch_selection("per_switch", "leaf101, leaf102 leaf101"),
                          {"switches": {"hosts": ["leaf101", "leaf102"]}})
+        self.assertEqual(nd_switch_selection("per_switch", ["S1", "S2", "S1"]),
+                         {"switches": {"hosts": ["S1", "S2"]}})
+        self.assertEqual(nd_switch_selection("named", groups=[{"name": "g", "hosts": ["S1", "S2"]}]),
+                         {"update_groups": {"g": {"hosts": ["S1", "S2"]}}})
+
+    def test_image_selections_per_model_and_version_reach_and_drive_the_script(self):
+        from nxos_jobs import nd_image_selections
+        from nd_interfaces import nd_helpers
+        helpers = nd_helpers()
+        selection = nd_image_selections([
+            {"model": "N9K-C9336C-FX2", "version": "10.6(3)", "image": "nxos64-cs.10.6.4.M.bin"},
+            {"model": "N9K-C93108TC-EX", "version": "10.3(8)", "image": ""}])
+        self.assertEqual(selection, {"image_selections": [
+            {"model": "N9K-C9336C-FX2", "version": "10.6(3)", "image": "nxos64-cs.10.6.4.M.bin"}]})
+        for entries in ([], [{"model": "m", "version": "v", "image": ""}],
+                        [{"model": "m", "version": "v", "image": "a.bin"}, {"model": "M", "version": "v", "image": "b.bin"}]):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                nd_image_selections(entries)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.yaml"
+            path.write_text(yaml.safe_dump({"nexus_dashboard": {"host": "nd.example.test"}, **selection}))
+            args = helpers["parse_args"](["--config", str(path)])
+            self.assertEqual(args.image_selections, {("N9K-C9336C-FX2", "10.6(3)"): "nxos64-cs.10.6.4.M.bin"})
+            path.write_text(yaml.safe_dump({"nexus_dashboard": {"host": "nd.example.test"}, **selection,
+                                            "image_mappings": {}}))
+            with self.assertRaises(SystemExit):
+                helpers["parse_args"](["--config", str(path)])
+        def image(name, release):
+            return {"imageName": name, "imagePresent": "present", "imageSubType": "nx-os", "platform": "n9k",
+                    "imageVersion": release, "releaseVersion": release}
+
+        def record(name, model, version, fabric="Core", **extra):
+            return {"fabricName": fabric, "fabricType": "classicLan", "hostname": name, "model": model,
+                    "softwareVersion": version, "serialNumber": name.upper(), "switchId": name.upper(),
+                    "fabricManagementIp": "192.0.2.10", "additionalData": {"usage": "others"}, **extra}
+
+        images = {"uploadedImages": [
+            image("nxos64-cs.10.6.4.M.bin", "10.6.4"), image("nxos64-s1.10.6.3.F.bin", "10.6.3"),
+            image("nxos64-s1.10.6.4.M.bin", "10.6.4"),
+            {**image("nxos64-cs.10.6.5.M.bin", "10.6.5"), "imagePresent": "missing"}]}
+        inventory = {"switches": [
+            record("core01", "N9K-C9336C-FX2", "10.6(3)",
+                   vpcData={"peerName": "core02", "vpcRole": "primary"}),
+            record("sg2", "N9364E-SG2-O", "10.6(4)", "AI"),
+            record("apic-leaf", "N9K-C9336C-FX2", "16.1(5e)", "Asgard", fabricType="Aci",
+                   additionalData={"usage": "aci"})]}
+        switches = helpers["load_switches"](inventory)
+        self.assertEqual([(switch.fabric, switch.name) for switch in switches], [("AI", "sg2"), ("Core", "core01")])
+        core = switches[1]
+        self.assertEqual((core.serial, core.model, core.version, core.address, core.is_vpc),
+                         ("CORE01", "N9K-C9336C-FX2", "10.6(3)", "192.0.2.10", True))
+        self.assertEqual([item["name"] for item in helpers["eligible_images"](images)],
+                         ["nxos64-s1.10.6.4.M.bin", "nxos64-cs.10.6.4.M.bin", "nxos64-s1.10.6.3.F.bin"])
+        chosen = {("N9K-C9336C-FX2", "10.6(3)"): "nxos64-cs.10.6.4.M.bin"}
+        plan = helpers["make_plan"]("core", [core], [], images, image_selections=chosen)
+        self.assertEqual((plan.target_version, plan.image_name), ("10.6.4", "nxos64-cs.10.6.4.M.bin"))
+        sg2 = switches[0]
+        self.assertIsNone(helpers["make_plan"]("none", [sg2], [], images, image_selections=chosen))
+        silicon_one = {("N9364E-SG2-O", "10.6(4)"): "nxos64-s1.10.6.4.M.bin"}
+        self.assertEqual(helpers["make_plan"]("sg2", [sg2], [], images, image_selections=silicon_one).image_name,
+                         "nxos64-s1.10.6.4.M.bin")
+        with self.assertRaisesRegex(ValueError, "no upgrade image selected"):
+            helpers["make_plan"]("mixed", [core, sg2], [], images, image_selections=chosen)
+        with self.assertRaisesRegex(ValueError, "not a Present/Verified"):
+            helpers["make_plan"]("core", [core], [], images, image_selections={
+                ("N9K-C9336C-FX2", "10.6(3)"): "nxos64-cs.10.6.5.M.bin"})
+
+    def test_platform_families_keep_cloud_scale_and_silicon_one_apart(self):
+        from nd_interfaces import nd_helpers
+        helpers = nd_helpers()
+
+        def image(name, release):
+            return {"imageName": name, "imagePresent": "present", "imageSubType": "nx-os", "platform": "n9k",
+                    "releaseVersion": release}
+
+        images = [image("nxos64-cs.10.6.4.M.bin", "10.6.4"), image("nxos64-s1.10.6.4.M.bin", "10.6.4"),
+                  image("nxos.9.3.16.bin", "9.3.16")]
+        self.assertEqual({entry["name"]: entry["family"] for entry in helpers["eligible_images"](images)},
+                         {"nxos64-cs.10.6.4.M.bin": "cloud-scale", "nxos64-s1.10.6.4.M.bin": "silicon-one",
+                          "nxos.9.3.16.bin": "cloud-scale"})
+        cloud = helpers["Switch"]("A", "leaf", "", "N9K-C9336C-FX2", "10.6(3)", "n9k", "", "", "F1")
+        silicon = helpers["Switch"]("B", "spine", "", "N9364E-SG2-O", "10.6(3)", "", "", "", "F1")
+        families = {"N9K-C9336C-FX2": "cloud-scale", "N9364E-SG2-O": "silicon-one"}
+        choose = {("N9K-C9336C-FX2", "10.6(3)"): "nxos64-cs.10.6.4.M.bin",
+                  ("N9364E-SG2-O", "10.6(3)"): "nxos64-s1.10.6.4.M.bin"}
+        self.assertEqual(helpers["make_plan"]("a", [cloud], [], images, image_selections=choose,
+                                              platform_families=families).image_name, "nxos64-cs.10.6.4.M.bin")
+        with self.assertRaisesRegex(ValueError, "mixes cloud-scale and silicon-one"):
+            helpers["make_plan"]("both", [cloud, silicon], [], images, image_selections=choose,
+                                 platform_families=families)
+        with self.assertRaisesRegex(ValueError, "cloud-scale image but spine"):
+            helpers["make_plan"]("b", [silicon], [], images, platform_families=families, image_selections={
+                ("N9364E-SG2-O", "10.6(3)"): "nxos64-cs.10.6.4.M.bin"})
+        with self.assertRaisesRegex(ValueError, "not in the Cloud Scale / Silicon One platform table"):
+            helpers["make_plan"]("c", [silicon], [], images, image_selections=choose,
+                                 platform_families={"N9K-C9336C-FX2": "cloud-scale"})
+        for invalid in (None, {}, {"M": "other"}, {"": "cloud-scale"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                helpers["load_platform_families"](invalid)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.yaml"
+            document = {"nexus_dashboard": {"host": "nd.example.test"}, "platform_families": {"n9k-x": "silicon-one"}}
+            path.write_text(yaml.safe_dump(document))
+            with self.assertRaises(SystemExit):
+                helpers["parse_args"](["--config", str(path)])
+            document["image_selections"] = [{"model": "N9K-X", "version": "1", "image": "a.bin"}]
+            path.write_text(yaml.safe_dump(document))
+            self.assertEqual(helpers["parse_args"](["--config", str(path)]).platform_families,
+                             {"N9K-X": "silicon-one"})
+
+    def test_group_execution_defaults_to_serial_and_parallel_refuses_vpc_peers(self):
+        from nd_interfaces import nd_helpers
+        helpers = nd_helpers()
+        peer_a = helpers["Switch"]("A", "core01", "", "N9K-X", "10.6(3)", "n9k", "core02", "primary", "F1")
+        peer_b = helpers["Switch"]("B", "core02", "", "N9K-X", "10.6(3)", "n9k", "core01", "secondary", "F1")
+        alone = helpers["Switch"]("C", "leaf", "", "N9K-X", "10.6(3)", "n9k", "", "", "F1")
+        plan = lambda *members: helpers["Plan"](tuple(members), "10.6.4", "x.bin", "g", ())
+        helpers["check_parallel_vpc"]([plan(peer_a, peer_b)], "serial")
+        helpers["check_parallel_vpc"]([plan(peer_a, alone), plan(peer_b)], "parallel")
+        with self.assertRaisesRegex(ValueError, "vPC peers core01 and core02"):
+            helpers["check_parallel_vpc"]([plan(peer_a, alone, peer_b)], "parallel")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.yaml"
+            path.write_text(yaml.safe_dump({"nexus_dashboard": {"host": "nd.example.test"}}))
+            self.assertEqual(helpers["parse_args"](["--config", str(path)]).execution, "serial")
+            path.write_text(yaml.safe_dump({"nexus_dashboard": {"host": "nd.example.test"}, "execution": "parallel"}))
+            self.assertEqual(helpers["parse_args"](["--config", str(path)]).execution, "parallel")
+            self.assertEqual(helpers["parse_args"](["--config", str(path), "--execution", "serial"]).execution, "serial")
+            path.write_text(yaml.safe_dump({"nexus_dashboard": {"host": "nd.example.test"}, "execution": "both"}))
+            with self.assertRaises(SystemExit):
+                helpers["parse_args"](["--config", str(path)])
+        client = MagicMock()
+        client.request.return_value = {"updateReportChecks": []}
+        group = helpers["Plan"]((alone,), "10.6.4", "x.bin", "g", ())
+        helpers["apply_plan"](client, group, [], [], False, "parallel")
+        put = next(call for call in client.request.call_args_list if call.args[0] == "PUT")
+        self.assertEqual(put.args[2]["execution"], "parallel")
+
+    def test_nd_collections_follow_remaining_page_counts(self):
+        from nd_interfaces import nd_helpers
+        client = MagicMock()
+        client.request.side_effect = [
+            {"switches": [{"serialNumber": "A"}], "meta": {"counts": {"remaining": 1}}},
+            {"switches": [{"serialNumber": "B"}], "meta": {"counts": {"remaining": 0}}}]
+        merged = nd_helpers()["fetch_all"](client, "/manage/inventory/switches", "switches")
+        self.assertEqual([item["serialNumber"] for item in merged["switches"]], ["A", "B"])
+        self.assertEqual(client.request.call_args_list[1].args[1], "/manage/inventory/switches?max=1&offset=1")
+        client.request.side_effect = [{"switches": [{"serialNumber": "A"}], "meta": {"counts": {"remaining": 5}}},
+                                      {"switches": []}]
+        with self.assertRaises(RuntimeError):
+            nd_helpers()["fetch_all"](client, "/manage/inventory/switches", "switches")
 
     def test_staging_implementations_are_bundled_in_this_repository(self):
         directory = Path(__file__).resolve().parent / "nxos-scripts"
@@ -1635,7 +1775,26 @@ class NXJobTests(unittest.TestCase):
 
 
 class NXProcessTests(unittest.IsolatedAsyncioTestCase):
-    async def test_existing_group_ui_loads_members_additions_and_invalidates_dashboard(self):
+    INVENTORY = {
+        "switches": [
+            {"fabric": "F1", "name": "F1-switch", "serial": "F1-serial", "address": "192.0.2.1",
+             "model": "N9K-C93180YC-EX", "version": "9.3(8)", "is_vpc": False},
+            {"fabric": "F1", "name": "F1-extra", "serial": "extra-serial", "address": "192.0.2.3",
+             "model": "N9K-C93240YC-FX2", "version": "10.3(8)", "is_vpc": True},
+            {"fabric": "F2", "name": "F2-switch", "serial": "F2-serial", "address": "192.0.2.2",
+             "model": "N9K-C93180YC-EX", "version": "9.3(8)", "is_vpc": False},
+            {"fabric": "F2", "name": "F2-s1", "serial": "s1-serial", "address": "192.0.2.4",
+             "model": "N9364E-SG2-O", "version": "10.6(4)", "is_vpc": False},
+            {"fabric": "F1", "name": "F1-new", "serial": "new-serial", "address": "192.0.2.5",
+             "model": "N9K-NEW", "version": "10.6(4)", "is_vpc": False}],
+        "images": [{"name": "nxos.9.3.16.bin", "version": "9.3.16", "family": "cloud-scale"},
+                   {"name": "nxos64-cs.10.6.4.M.bin", "version": "10.6.4", "family": "cloud-scale"},
+                   {"name": "nxos64-s1.10.6.4.M.bin", "version": "10.6.4", "family": "silicon-one"}],
+        "groups": [{"fabric": fabric, "name": "leaf", "members": [fabric + "-serial"]} for fabric in ("F1", "F2")],
+    }
+
+    def nd_ui(self, directory):
+        """Patches the ND staging panel and returns (context manager, helper namespace)."""
         import automation_ui as web
         from nicegui import ui
         from nicegui.client import Client
@@ -1646,140 +1805,187 @@ class NXProcessTests(unittest.IsolatedAsyncioTestCase):
         async def click(button):
             handler = next(listener.handler for listener in button._event_listeners.values()
                            if listener.type == "click")
-            await inspect.getclosurevars(handler).nonlocals["callback"]()
+            result = inspect.getclosurevars(handler).nonlocals["callback"]()
+            if inspect.isawaitable(result):
+                await result
 
         service = MagicMock()
-        service.update_groups.return_value = (
-            [{"fabric": fabric, "name": "leaf", "members": [fabric + "-serial"]} for fabric in ("F1", "F2")],
-            [{"fabric": fabric, "name": fabric + "-switch", "serial": fabric + "-serial"} for fabric in ("F1", "F2")],
-        )
+        service.staging_inventory.return_value = self.INVENTORY
         job = MagicMock(cancelled=False)
         job.run = AsyncMock(return_value=0)
-        storage = {}
-        with tempfile.TemporaryDirectory() as directory, Client(ui.page("/_nd_existing_test")), \
-                patch.object(web, "app", SimpleNamespace(storage=SimpleNamespace(user=storage))), \
-                patch.object(web, "owner", return_value="operator"), \
-                patch.object(web, "dashboard_picker",
-                             side_effect=lambda label: ui.select({"nd": "ND", "nd2": "ND2"}, value="nd")), \
-                patch.object(web, "STORE", create=True) as store, \
-                patch.object(web, "saved_credentials", side_effect=lambda *args: {
-                    "username": "netops", "domain": "local", "password": "synthetic"}), \
-                patch.object(web, "InterfaceDescriptions", return_value=service) as client_type, \
-                patch.object(web.run, "io_bound", side_effect=io_bound), \
-                patch.object(web, "output_directory", return_value=Path(directory)), \
-                patch.object(web, "NXJob", return_value=job) as factory, \
-                patch.object(web, "confirm", new=AsyncMock(return_value=True)), \
-                patch.object(web, "notify_error") as error:
-            store.dashboards.return_value = [
-                {"id": item, "address": item + ".example.test", "verify_tls": True} for item in ("nd", "nd2")]
-            with ui.column() as container:
-                web.nxos_panel("nd")
-            elements = list(container.descendants())
-            mode = next(item for item in elements if getattr(item, "options", {}).get("existing") == "Existing update groups")
-            mode.value = "existing"
-            load = next(item for item in elements if item._props.get("label") == "Load existing update groups")
-            start = next(item for item in elements if item._props.get("label") == "Run staging")
-            await click(start)
-            factory.assert_not_called()
-            error.assert_called_once()
-            error.reset_mock()
-            await click(load)
-            client_type.assert_called_once_with("https://nd.example.test", "netops", "synthetic", True, "local")
-            service.close.assert_called_once()
-            elements = list(container.descendants())
-            for fabric in ("F1", "F2"):
-                next(item for item in elements if getattr(item, "text", "") == f"{fabric} / leaf").value = True
-                self.assertTrue(any(getattr(item, "text", "") == f"Current members: {fabric}-switch [{fabric}-serial]"
-                                    for item in elements))
-            additions = [item for item in elements if item._props.get("label") == "Additional switches"]
-            additions[0].value = "extra, extra"
-            for apply in (False, True):
-                next(item for item in elements if getattr(item, "text", "") == "Apply staging changes").value = apply
-                await click(start)
-                error.assert_not_called()
-                config = factory.call_args.args[2]
-                self.assertNotIn("update_groups", config)
-                self.assertEqual(config["parallel_groups"], 10)
-                self.assertEqual(config["existing_groups"], [
-                    {"fabric": fabric, "name": "leaf", "members": [fabric + "-serial"],
-                     "add_hosts": ["extra"] if fabric == "F1" else []} for fabric in ("F1", "F2")])
-                self.assertEqual(factory.call_args.kwargs["apply"], apply)
-            factory.reset_mock()
-            profile = next(item for item in elements if getattr(item, "options", {}) == {"nd": "ND", "nd2": "ND2"})
-            profile.value = "nd2"
-            await click(start)
-            factory.assert_not_called()
-            error.assert_called_once()
-            self.assertFalse(any(item._props.get("label") == "Additional switches" for item in container.descendants()))
-            container.delete()
+        stack = contextlib.ExitStack()
+        stack.enter_context(Client(ui.page("/_nd_staging_test")))
+        stack.enter_context(patch.object(web, "app", SimpleNamespace(storage=SimpleNamespace(user={}))))
+        stack.enter_context(patch.object(web, "owner", return_value="operator"))
+        stack.enter_context(patch.object(web, "dashboard_picker",
+                                         side_effect=lambda label: ui.select({"nd": "ND", "nd2": "ND2"}, value="nd")))
+        store = stack.enter_context(patch.object(web, "STORE", create=True))
+        stack.enter_context(patch.object(web, "saved_credentials", side_effect=lambda *args: {
+            "username": "netops", "domain": "local", "password": "synthetic"}))
+        client_type = stack.enter_context(patch.object(web, "InterfaceDescriptions", return_value=service))
+        stack.enter_context(patch.object(web.run, "io_bound", side_effect=io_bound))
+        stack.enter_context(patch.object(web, "output_directory", return_value=Path(directory)))
+        factory = stack.enter_context(patch.object(web, "NXJob", return_value=job))
+        stack.enter_context(patch.object(web, "confirm", new=AsyncMock(return_value=True)))
+        error = stack.enter_context(patch.object(web, "notify_error"))
+        store.dashboards.return_value = [
+            {"id": item, "name": item, "address": item + ".example.test", "verify_tls": True} for item in ("nd", "nd2")]
+        store.switch_platforms.return_value = {"N9K-C93180YC-EX": "cloud-scale", "N9K-C93240YC-FX2": "cloud-scale",
+                                               "N9364E-SG2-O": "silicon-one"}
+        with ui.column() as container:
+            web.nxos_panel("nd")
 
-    async def test_nd_ui_passes_edited_rules_to_plan_and_apply(self):
-        import automation_ui as web
-        from nicegui import ui
-        from nicegui.client import Client
-        text = """upgrade_rules:
-  - models: ["N9K-C93240YC-FX2"]
-    source_version: "10.6"
-    target_version: "10.6.4"
-"""
-        for apply in (False, True):
-            with self.subTest(apply=apply), tempfile.TemporaryDirectory() as directory:
-                images_text = 'image_mappings:\n  "10.6.4": nxos64-cs.10.6.4.M.bin\n'
-                storage = {"nd_upgrade_rules_yaml": text, "nd_image_mappings_yaml": images_text}
-                job = MagicMock(cancelled=False)
-                job.run = AsyncMock(return_value=0)
-                with Client(ui.page("/_nd_rules_test")), \
-                        patch.object(web, "app", SimpleNamespace(storage=SimpleNamespace(user=storage))), \
-                        patch.object(web, "owner", return_value="operator"), \
-                        patch.object(web, "dashboard_picker",
-                                     side_effect=lambda label: ui.select({"nd": "ND"}, value="nd")), \
-                        patch.object(web, "STORE", create=True) as store, \
-                        patch.object(web, "saved_credentials", return_value={
-                            "username": "netops", "domain": "local", "password": "synthetic"}), \
-                        patch.object(web, "output_directory", return_value=Path(directory)), \
-                        patch.object(web, "NXJob", return_value=job) as factory, \
-                        patch.object(web, "confirm", new=AsyncMock(return_value=True)), \
-                        patch.object(web, "notify_error") as error:
-                    store.dashboards.return_value = [{"id": "nd", "address": "nd.example.test", "verify_tls": True}]
-                    with ui.column() as container:
-                        web.nxos_panel("nd")
-                    elements = list(container.descendants())
-                    rules = next(element for element in elements
-                                 if element._props.get("label") == "Upgrade rules YAML")
-                    self.assertEqual(rules.value, text)
-                    images = next(element for element in elements
-                                  if element._props.get("label") == "Image mappings YAML")
-                    self.assertEqual(images.value, images_text)
-                    next(element for element in elements
-                         if element._props.get("label") == "Update group name").value = "leaf"
-                    next(element for element in elements
-                         if element._props.get("label") == "Member switches").value = "r143b-sw1"
-                    next(element for element in elements
-                         if getattr(element, "text", "") == "Apply staging changes").value = apply
-                    button = next(element for element in elements
-                                  if element._props.get("label") == "Run staging")
-                    handler = next(listener.handler for listener in button._event_listeners.values()
-                                   if listener.type == "click")
-                    start = inspect.getclosurevars(handler).nonlocals["callback"]
-                    await start()
-                    error.assert_not_called()
-                    config = factory.call_args.args[2]
-                    self.assertEqual(config["upgrade_rules"], yaml.safe_load(text)["upgrade_rules"])
-                    self.assertEqual(config["image_mappings"], yaml.safe_load(images_text)["image_mappings"])
-                    self.assertEqual(factory.call_args.kwargs["apply"], apply)
-                    job.run.assert_awaited_once()
-                    factory.reset_mock()
-                    rules.value = "upgrade_rules: []"
-                    await start()
-                    error.assert_called_once()
-                    factory.assert_not_called()
-                    error.reset_mock()
-                    rules.value = text
-                    images.value = "image_mappings: []"
-                    await start()
-                    error.assert_called_once()
-                    factory.assert_not_called()
-                    container.delete()
+        def find(**match):
+            for item in container.descendants():
+                if all(getattr(item, "text", None) == value if key == "text" else item._props.get(key) == value
+                       for key, value in match.items()):
+                    return item
+            raise AssertionError(f"No element matching {match}")
+
+        def image_menu(prefix):
+            return next(item for item in container.descendants()
+                        if str(item._props.get("label", "")).startswith(prefix))
+
+        return stack, SimpleNamespace(container=container, click=click, find=find, image_menu=image_menu, ui=ui,
+                                      service=service, client_type=client_type, factory=factory, job=job,
+                                      error=error)
+
+    async def test_existing_group_ui_loads_members_additions_and_invalidates_dashboard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stack, t = self.nd_ui(directory)
+            with stack:
+                next(item for item in t.container.descendants()
+                     if getattr(item, "options", {}).get("existing") == "Existing update groups").value = "existing"
+                start = t.find(label="Run staging")
+                await t.click(start)
+                t.factory.assert_not_called()
+                t.error.assert_called_once()
+                t.error.reset_mock()
+                await t.click(t.find(label="Connect dashboard"))
+                t.client_type.assert_called_once_with("https://nd.example.test", "netops", "synthetic", True, "local")
+                t.service.close.assert_called_once()
+                for fabric in ("F1", "F2"):
+                    t.find(text=f"{fabric} / leaf").value = True
+                    self.assertTrue(any(getattr(item, "text", "") == f"Current members: {fabric}-switch [{fabric}-serial] | Cloud Scale"
+                                        for item in t.container.descendants()))
+                additions = [item for item in t.container.descendants()
+                             if item._props.get("label") == "Additional switches (optional)"]
+                self.assertEqual(list(additions[0].options), ["extra-serial"])
+                self.assertEqual(list(additions[1].options), [])
+                additions[0].value = ["extra-serial"]
+                await t.click(start)
+                t.error.assert_called_once()
+                t.factory.assert_not_called()
+                t.error.reset_mock()
+                t.image_menu("N9K-C93180YC-EX (Cloud Scale) running 9.3(8) (2 switch").value = "nxos.9.3.16.bin"
+                t.image_menu("N9K-C93240YC-FX2 (Cloud Scale) running 10.3(8)").value = "skip"
+                for apply in (False, True):
+                    t.find(text="Apply staging changes").value = apply
+                    await t.click(start)
+                    t.error.assert_not_called()
+                    config = t.factory.call_args.args[2]
+                    self.assertNotIn("update_groups", config)
+                    self.assertNotIn("upgrade_rules", config)
+                    self.assertEqual(config["parallel_groups"], 10)
+                    self.assertEqual(config["existing_groups"], [
+                        {"fabric": fabric, "name": "leaf", "members": [fabric + "-serial"],
+                         "add_hosts": ["extra-serial"] if fabric == "F1" else []} for fabric in ("F1", "F2")])
+                    self.assertEqual(config["image_selections"], [
+                        {"model": "N9K-C93180YC-EX", "version": "9.3(8)", "image": "nxos.9.3.16.bin"}])
+                    self.assertEqual(config["platform_families"], {"N9K-C93180YC-EX": "cloud-scale",
+                                                                    "N9K-C93240YC-FX2": "cloud-scale"})
+                    self.assertEqual(t.factory.call_args.kwargs["apply"], apply)
+                t.factory.reset_mock()
+                next(item for item in t.container.descendants()
+                     if getattr(item, "options", {}) == {"nd": "ND", "nd2": "ND2"}).value = "nd2"
+                await t.click(start)
+                t.factory.assert_not_called()
+                t.error.assert_called_once()
+                self.assertFalse(any(item._props.get("label") == "Additional switches (optional)"
+                                     for item in t.container.descendants()))
+                t.container.delete()
+
+    async def test_nd_ui_builds_named_and_per_switch_groups_across_fabrics_with_image_menus(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stack, t = self.nd_ui(directory)
+            with stack:
+                start = t.find(label="Run staging")
+                await t.click(t.find(label="Connect dashboard"))
+                fabric = t.find(label="Fabric")
+                table = next(item for item in t.container.descendants() if isinstance(item, t.ui.table))
+                add = next(item for item in t.container.descendants()
+                           if getattr(item, "text", "") == "Add update group")
+                self.assertEqual(fabric.options, ["F1", "F2"])
+                self.assertFalse(any(label in str(item._props.get("label", "")) for item in t.container.descendants()
+                                     for label in ("Upgrade rules YAML", "Image mappings YAML")))
+
+                def choose(name, serial):
+                    fabric.value = name
+                    self.assertEqual({row["serial"] for row in table.rows} >= {serial}, True)
+                    table.selected = [row for row in table.rows if row["serial"] == serial]
+
+                choose("F1", "F1-serial")
+                await t.click(add)
+                t.error.assert_called_once()
+                t.error.reset_mock()
+                t.find(label="Update group name").value = "leaf-one"
+                await t.click(add)
+                t.error.assert_not_called()
+                self.assertNotIn("F1-serial", {row["serial"] for row in table.rows})
+                choose("F2", "F2-serial")
+                self.assertNotIn("new-serial", {row["serial"] for row in table.rows})
+                table.selected = list(table.rows)
+                t.find(label="Update group name").value = "mixed"
+                await t.click(add)
+                t.error.assert_called_once()
+                self.assertIn("cannot share", str(t.error.call_args.args[0]))
+                t.error.reset_mock()
+                table.selected = [row for row in table.rows if row["serial"] == "F2-serial"]
+                t.find(label="Update group name").value = "leaf-two"
+                await t.click(add)
+                t.error.assert_not_called()
+                choose("F2", "s1-serial")
+                t.find(label="Update group name").value = "spine-s1"
+                await t.click(add)
+                t.error.assert_not_called()
+                self.assertEqual(list(t.image_menu("N9364E-SG2-O (Silicon One) running 10.6(4)").options),
+                                 ["skip", "nxos64-s1.10.6.4.M.bin"])
+                self.assertEqual(list(t.image_menu("N9K-C93180YC-EX (Cloud Scale)").options),
+                                 ["skip", "nxos.9.3.16.bin", "nxos64-cs.10.6.4.M.bin"])
+                t.image_menu("N9364E-SG2-O (Silicon One)").value = "nxos64-s1.10.6.4.M.bin"
+                await t.click(start)
+                t.error.assert_called_once()
+                t.factory.assert_not_called()
+                t.error.reset_mock()
+                t.image_menu("N9K-C93180YC-EX (Cloud Scale) running 9.3(8) (2 switch").value = "nxos.9.3.16.bin"
+                await t.click(start)
+                t.error.assert_not_called()
+                config = t.factory.call_args.args[2]
+                self.assertEqual(config["update_groups"], {"leaf-one": {"hosts": ["F1-serial"]},
+                                                           "leaf-two": {"hosts": ["F2-serial"]},
+                                                           "spine-s1": {"hosts": ["s1-serial"]}})
+                self.assertEqual(config["platform_families"], {"N9K-C93180YC-EX": "cloud-scale",
+                                                                "N9364E-SG2-O": "silicon-one"})
+                self.assertEqual({entry["model"]: entry["image"] for entry in config["image_selections"]},
+                                 {"N9K-C93180YC-EX": "nxos.9.3.16.bin", "N9364E-SG2-O": "nxos64-s1.10.6.4.M.bin"})
+                self.assertNotIn("upgrade_rules", config)
+                next(item for item in t.container.descendants()
+                     if getattr(item, "options", {}).get("per_switch") == "Per-switch groups").value = "per_switch"
+                self.assertEqual(next(item for item in t.container.descendants()
+                                      if getattr(item, "text", "") in ("Add update group", "Add switches")).text,
+                                 "Add switches")
+                choose("F1", "F1-serial")
+                await t.click(add)
+                choose("F2", "F2-serial")
+                await t.click(add)
+                t.error.assert_not_called()
+                t.factory.reset_mock()
+                await t.click(start)
+                t.error.assert_not_called()
+                config = t.factory.call_args.args[2]
+                self.assertEqual(config["switches"], {"hosts": ["F1-serial", "F2-serial"]})
+                self.assertNotIn("update_groups", config)
+                t.container.delete()
 
     async def test_child_environment_is_isolated_and_console_is_redacted(self):
         with tempfile.TemporaryDirectory() as directory, patch("nxos_jobs.Path.is_file", return_value=True):
@@ -1795,6 +2001,210 @@ class NXProcessTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(messages, ["[REDACTED]", "vault-key-inherited False"])
             self.assertNotIn("synthetic-job-secret", (job.directory / "console.log").read_text())
             self.assertEqual(job.credentials, {})
+
+
+class FakeChannel:
+    """Scripted pseudo-terminal channel for the pre-upgrade script runner."""
+
+    def __init__(self, chunks, status=0):
+        self.chunks, self.status, self.sent, self.command = list(chunks), status, [], ""
+
+    def get_pty(self, **kwargs):
+        pass
+
+    def exec_command(self, command):
+        self.command = command
+
+    def settimeout(self, value):
+        pass
+
+    def recv(self, size):
+        if not self.chunks:
+            return b""
+        chunk = self.chunks.pop(0)
+        if chunk is None:
+            raise TimeoutError
+        return chunk
+
+    def send(self, data):
+        self.sent.append(data)
+
+    def recv_exit_status(self):
+        return self.status
+
+    def close(self):
+        pass
+
+
+class FakeSSH:
+    def __init__(self, channel, bundle=b"bundle"):
+        self.channel, self.bundle, self.put, self.removed, self.downloaded = channel, bundle, [], [], []
+        outer = self
+
+        class Sftp:
+            def put(self, local, remote):
+                outer.put.append(remote)
+
+            def chmod(self, remote, mode):
+                pass
+
+            def get(self, remote, local):
+                outer.downloaded.append(remote)
+                Path(local).write_bytes(outer.bundle)
+
+            def remove(self, remote):
+                outer.removed.append(remote)
+
+            def close(self):
+                pass
+
+        self.sftp = Sftp()
+
+    def open_sftp(self):
+        return self.sftp
+
+    def get_transport(self):
+        return SimpleNamespace(open_session=lambda: self.channel)
+
+    def close(self):
+        pass
+
+
+class PreUpgradeValidationTests(unittest.TestCase):
+    OUTPUT = (b"Enter username for APIC login          : ", None, b"admin\r\nEnter password for corresponding User  : ",
+              b"\r\n[1/2] Fabric Node Status ... PASS\r\n=== Summary Result ===\r\n\r\nPASS : 20\r\n"
+              b"FAIL - OUTAGE WARNING!! :  2\r\nMANUAL CHECK REQUIRED : 3\r\n\r\n"
+              b"      Result Bundle: /data/techsupport/preupgrade_validator_2026.tgz\r\n")
+
+    def runner(self, directory, **overrides):
+        import aci_puv
+        options = dict(host="apic1.example.test", ssh_username="apic:corp\\ops", script_user="apic#corp\\\\ops",
+                       password="synthetic-secret", target="aci-apic-dk9.6.1.3f.bin", api_only=False, timeout=600,
+                       directory=Path(directory) / "run")
+        options.update(overrides)
+        return aci_puv.PuvRun(**options)
+
+    def test_runner_answers_prompts_privately_downloads_bundle_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as directory:
+            channel = FakeChannel(self.OUTPUT)
+            ssh = FakeSSH(channel)
+            messages = []
+            result = self.runner(directory, connect=lambda: ssh).run(messages.append)
+            self.assertEqual(channel.sent, ["apic#corp\\\\ops\n", "synthetic-secret\n"])
+            self.assertNotIn("synthetic-secret", channel.command)
+            self.assertIn("-t aci-apic-dk9.6.1.3f.bin", channel.command)
+            self.assertNotIn(" -a", channel.command)
+            self.assertEqual(result["summary"], {"PASS": 20, "FAIL - OUTAGE WARNING!!": 2, "MANUAL CHECK REQUIRED": 3})
+            self.assertEqual(result["status"], 0)
+            self.assertEqual(result["bundle"].read_bytes(), b"bundle")
+            self.assertEqual(ssh.removed, ["/data/techsupport/aci-preupgrade-validation-script.py",
+                                           "/data/techsupport/preupgrade_validator_2026.tgz"])
+            self.assertNotIn("synthetic-secret", result["console"].read_text())
+            self.assertEqual(result["console"].stat().st_mode & 0o777, 0o600)
+
+    def test_api_only_sends_no_credentials_and_cancel_stops_the_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            channel = FakeChannel([b"Enter username for APIC login : ", None])
+            run = self.runner(directory, api_only=True, connect=lambda: FakeSSH(channel))
+            self.assertIn(" -a", run.command())
+            cancel = threading.Event()
+            cancel.set()
+            result = run.run(lambda message: None, cancel)
+            self.assertEqual((channel.sent, result["status"], result["bundle"]), ([], -15, None))
+
+    def test_runner_validates_inputs_and_login_formats(self):
+        import aci_puv
+        with tempfile.TemporaryDirectory() as directory:
+            for overrides in ({"target": "6.1(3f); reboot"}, {"target": ""}, {"host": "apic;1"},
+                              {"timeout": 5}, {"password": ""}):
+                with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                    self.runner(directory, **overrides)
+        self.assertEqual(aci_puv.script_username("admin", "local"), "admin")
+        self.assertEqual(aci_puv.script_username("admin", "corp"), "apic#corp\\\\admin")
+        self.assertEqual(aci_puv.target_versions(SimpleNamespace(get_class=lambda *args: [
+            {"isoname": "aci-apic-dk9.6.1.3f.bin"}, {"isoname": "aci-apic-dk9.5.2.7f.bin"}, {}])),
+            ["aci-apic-dk9.5.2.7f.bin", "aci-apic-dk9.6.1.3f.bin"])
+        self.assertEqual(aci_puv.parse_summary("no summary"), {})
+
+    def test_bundled_script_version_matches_its_release_record_and_is_packaged(self):
+        import aci_puv
+        updater = appliance_module("dc_puv_updater", "scripts/update_puv_script.py")
+        root = Path(__file__).resolve().parent / "aci-scripts"
+        text = (root / aci_puv.SCRIPT_NAME).read_text()
+        self.assertEqual(updater.script_version(text), updater.bundled_tag(root))
+        self.assertEqual(aci_puv.bundled_version(), updater.bundled_tag(root))
+        packaging = appliance_module("dc_package_puv", "scripts/package_source.py")
+        self.assertTrue({"aci_puv.py", "aci-scripts/aci-preupgrade-validation-script.py", "aci-scripts/PUV_VERSION",
+                         "aci-scripts/LICENSE-ACI-Pre-Upgrade-Validation-Script.txt"}.issubset(packaging.SOURCE_FILES))
+        requirements = (Path(__file__).parent / "requirements.txt").read_text()
+        self.assertTrue(all(name in requirements for name in ("six", "pexpect", "paramiko")))
+        script = subprocess.run([sys.executable, str(root / aci_puv.SCRIPT_NAME), "--version"],
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(script.stdout.strip(), updater.bundled_tag(root))
+
+    def test_release_check_fails_when_upstream_is_newer(self):
+        updater = appliance_module("dc_puv_check", "scripts/update_puv_script.py")
+        current = updater.bundled_tag()
+        for latest, expected in ((current, 0), ("v99.0.0", 1)):
+            with self.subTest(latest=latest), patch.object(updater, "latest_tag", return_value=latest), \
+                    patch.object(updater, "update") as update:
+                self.assertEqual(updater.main(["--check"]), expected)
+                update.assert_not_called()
+        with patch.object(updater, "latest_tag", return_value="v99.0.0"), patch.object(updater, "update") as update:
+            self.assertEqual(updater.main([]), 0)
+            update.assert_called_once_with("v99.0.0")
+        with patch.object(updater, "fetch", return_value=b'SCRIPT_VERSION = "v1.0.0"\n'), \
+                self.assertRaisesRegex(ValueError, "refusing to bundle"):
+            updater.update("v2.0.0", Path(tempfile.gettempdir()))
+
+
+class DocumentationTests(unittest.TestCase):
+    def test_every_document_exists_is_linked_from_start_here_and_links_resolve(self):
+        import automation_ui as web
+        slugs = [slug for slug, _ in web.DOCUMENTS]
+        self.assertEqual(slugs[0], "index")
+        index = web.document_text("index")
+        for slug in slugs:
+            text = web.document_text(slug)
+            self.assertNotIn("is not installed", text, slug)
+            for target in re.findall(r"\(#doc/([a-z-]+)\)", text):
+                self.assertIn(target, slugs, f"{slug} links to unknown document {target}")
+            if slug != "index":
+                self.assertIn(f"(#doc/{slug})", index, f"Start Here does not link to {slug}")
+                self.assertIn("(#doc/index)", text, f"{slug} has no link back to Start Here")
+        self.assertIn("add", index.lower())
+        self.assertLess(index.index("Before you start: add your inventories"), index.index("Which page do I use?"))
+        with self.assertRaises(ValueError):
+            web.document_text("../README")
+        packaging = appliance_module("dc_package_docs", "scripts/package_source.py")
+        self.assertEqual({f"docs/ui/{slug}.md" for slug in slugs},
+                         {name for name in packaging.SOURCE_FILES if name.startswith("docs/ui/")})
+
+    def test_command_and_check_tables_match_what_the_tools_actually_run(self):
+        import aci_puv
+        import automation_ui as web
+        from nd_interfaces import nd_helpers
+        validations = web.document_text("upgrades-switch-validations")
+        for command in dict.fromkeys(common.DIAGNOSTIC_COMMANDS):
+            self.assertIn(f"| `{command.replace('|', chr(92) + '|')}` |", validations, command)
+        staging = web.document_text("upgrades-staging")
+        helpers = nd_helpers()
+        for name in (*helpers["REQUESTED_CHECK_NAMES"], *helpers["NEW_CHECKS"]):
+            self.assertIn(f"`{helpers['CUSTOM_CHECK_PREFIX']}{name}`", staging, name)
+        for command in helpers["NEW_CHECKS"].values():
+            self.assertIn(command.replace("|", chr(92) + "|"), staging)
+        self.assertIn(f"{helpers['POST_UPDATE_DELAY']}-second", staging)
+        apic = web.document_text("upgrades-apic-checks")
+        total = subprocess.run([sys.executable, str(aci_puv.SCRIPT_DIR / aci_puv.SCRIPT_NAME), "--total-checks"],
+                               capture_output=True, text=True, check=True).stdout
+        count = int(re.search(r"(\d+)", total)[1])
+        self.assertIn(aci_puv.bundled_version(), apic, "Refresh the check tables when the bundled script changes")
+        self.assertIn(f"**{count} checks**", apic)
+        rows = [line for line in apic.split("### General checks")[1].split("## Steps")[0].splitlines()
+                if line.startswith("| ") and not line.startswith(("| Check", "| ---"))]
+        self.assertEqual(len(rows), count)
+        self.assertEqual(sum(row.rstrip().endswith("| Yes |") for row in rows), 8)
+
 
 
 class SnapshotTests(unittest.TestCase):
@@ -2355,6 +2765,13 @@ class ACICommandComparisonTests(unittest.TestCase):
         self.assertEqual(self.compare_outputs(before, after)[command]["state"], "MATCH")
         moved = {**after, summary: after[summary].replace("Eth1/26", "Eth1/27")}
         self.assertEqual(self.compare_outputs(before, moved)[command]["state"], "REVIEW")
+        changed_mac = {**after, command: header + row.format("po1").replace("0c9f.fb49", "0c9f.fb50")}
+        detail = self.compare_outputs(before, changed_mac)[command]["detail"]
+        self.assertIn("-MAC 0000.0c9f.fb49 on po4 (Ethernet1/26)", detail)
+        self.assertIn("+MAC 0000.0c9f.fb50 on po1 (Ethernet1/26)", detail)
+        extra = {**after, command: after[command] + row.format("po1").replace("fb49", "fb50")}
+        detail = self.compare_outputs(before, extra)[command]["detail"]
+        self.assertIn(" MAC 0000.0c9f.fb49 on po1 (Ethernet1/26) [pre: po4 (Ethernet1/26)]", detail)
         without_summary = {command: after[command]}
         self.assertEqual(self.compare_outputs({command: before[command]}, without_summary)[command]["state"], "REVIEW")
 
@@ -3121,6 +3538,20 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "No published releases"):
                 latest_release()
         get.assert_called_once_with(RELEASES_API, headers={"Accept": "application/vnd.github+json"}, timeout=10.0)
+
+    def test_switch_platform_table_defaults_to_cloud_scale_and_keeps_edits(self):
+        self.assertEqual(self.store.switch_platforms(), {})
+        self.assertEqual(self.store.add_switch_platforms(["n9k-c9336c-fx2", "N9364E-SG2-O", "N9K-C9336C-FX2"]),
+                         ["N9K-C9336C-FX2", "N9364E-SG2-O"])
+        self.store.set_switch_platform("n9364e-sg2-o", "silicon-one")
+        self.assertEqual(self.store.add_switch_platforms(["N9364E-SG2-O", "N9K-NEW"]), ["N9K-NEW"])
+        self.assertEqual(self.store.switch_platforms(), {
+            "N9364E-SG2-O": "silicon-one", "N9K-C9336C-FX2": "cloud-scale", "N9K-NEW": "cloud-scale"})
+        self.store.delete_switch_platform("N9K-NEW")
+        self.assertNotIn("N9K-NEW", self.store.switch_platforms())
+        for model, family in (("bad model", "cloud-scale"), ("", "cloud-scale"), ("N9K-X", "other")):
+            with self.subTest(model=model, family=family), self.assertRaises(ValueError):
+                self.store.set_switch_platform(model, family)
 
     def test_only_admin_can_create_users_and_duplicates_do_not_reset_passwords(self):
         self.store.create_user("operator", "engineer", "engineer-password")

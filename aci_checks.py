@@ -283,6 +283,14 @@ def _isis_signature(output: str) -> dict | None:
     return {key: {"state": ", ".join(sorted(states))} for key, states in adjacencies.items()} if found_header else None
 
 
+class _DisplaySignature(dict):
+    """Comparison signature plus per-key text used only when printing a diff."""
+
+    def __init__(self):
+        super().__init__()
+        self.display = {}
+
+
 def _mac_table_signature(output: str, channel_output: dict | None = None) -> dict | None:
     channels = (_port_channels(channel_output.get("output", ""))
                 if channel_output and channel_output.get("status") == "OK" else None) or {}
@@ -290,7 +298,7 @@ def _mac_table_signature(output: str, channel_output: dict | None = None) -> dic
     for index, line in enumerate(lines):
         if "MAC Address" not in line or "Ports/SWID.SSID.LID" not in line:
             continue
-        endpoints = {}
+        endpoints = _DisplaySignature()
         for row in lines[index + 1:]:
             if not row.strip() or not row.strip(" -+"):
                 continue
@@ -302,11 +310,15 @@ def _mac_table_signature(output: str, channel_output: dict | None = None) -> dic
             if mac_index is None or len(values[mac_index + 1:]) != 5:
                 raise ValueError(f"Cannot parse MAC table row: {row.strip()}")
             mac, port = values[mac_index].lower(), values[-1].lower()
+            label = port
             channel = re.fullmatch(r"po(\d+)", port) and channels.get(port[2:])
             if channel and channel["members"]:
                 # Port-channel IDs can change across reboots; the physical members do not.
-                port = "members " + ", ".join(sorted(channel["members"]))
-            endpoints[f"MAC {mac} on {port}"] = {"port": port}
+                members = ", ".join(sorted(channel["members"]))
+                port, label = f"members {members}", f"{label} ({members})"
+            key = f"MAC {mac} on {port}"
+            endpoints[key] = {"port": port}
+            endpoints.display[key] = f"MAC {mac} on {label}"
         return endpoints
     return None
 
@@ -434,8 +446,28 @@ def _signature_diff(before: dict, after: dict) -> str:
         return [f"{key} | " + " | ".join(f"{field}={value}" for field, value in sorted(values.items()))
                 for key, values in sorted(signature.items())]
 
-    return "\n".join(difflib.unified_diff(lines(before), lines(after),
-                                           fromfile="pre", tofile="post", lineterm=""))
+    def shown(signature, line):
+        key = line.split(" | ", 1)[0]
+        return getattr(signature, "display", {}).get(key, line)
+
+    pre_lines, post_lines = lines(before), lines(after)
+    pre_text = {line: shown(before, line) for line in pre_lines}
+    post_text = {line: shown(after, line) for line in post_lines}
+    diff = difflib.unified_diff(pre_lines, post_lines, fromfile="pre", tofile="post", lineterm="")
+    output = []
+    for line in diff:
+        prefix, text = line[:1], line[1:]
+        if prefix == "-" and text in pre_text and not line.startswith("---"):
+            line = "-" + pre_text[text]
+        elif prefix == "+" and text in post_text and not line.startswith("+++"):
+            line = "+" + post_text[text]
+        elif prefix == " " and text in post_text:
+            # Context lines exist in both captures; point out a renamed port-channel.
+            line = " " + post_text[text]
+            if pre_text.get(text, line[1:]) != line[1:]:
+                line += f" [pre: {pre_text[text].split(' on ', 1)[-1]}]"
+        output.append(line)
+    return "\n".join(output)
 
 
 def compare_snapshots(baseline: dict, current: dict) -> list[dict]:

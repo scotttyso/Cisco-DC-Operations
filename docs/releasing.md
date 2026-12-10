@@ -19,6 +19,14 @@ git push origin main
 git push origin v0.1.0
 ```
 
+The workflow also runs `automation-appliance/scripts/update_puv_script.py --check` and
+fails the release when Cisco publishes a newer
+[ACI Pre-Upgrade Validation Script](https://github.com/datacenter/ACI-Pre-Upgrade-Validation-Script)
+release than the copy in `aci-scripts/`. Before tagging, run
+`python automation-appliance/scripts/update_puv_script.py` (it updates the script and
+`aci-scripts/PUV_VERSION` when a newer release exists), review the diff, refresh the check tables in `docs/ui/upgrades-apic-checks.md` (a test fails until
+the documented script version and check count match the bundled script), run the tests, and commit.
+
 Use semantic versions: patch for fixes, minor for compatible features, and major
 for incompatible behavior or state migrations. Use a suffix such as `-rc.1` for
 pre-release testing. This first, pre-1.0 baseline is `v0.1.0`. Confirm the

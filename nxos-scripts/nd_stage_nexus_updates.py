@@ -26,6 +26,7 @@ API_PREFIX = "/api/v1"
 TARGET_VERSION_PATTERN = r"\d+(?:\.\d+)+(?:\.I\d+\.\d+)?"
 REPORT_CHECKS = "/manage/updateReports/reportChecks"
 SWITCHES = "/manage/fabricSoftware/switches"
+INVENTORY = "/manage/inventory/switches"
 IMAGES = "/manage/fabricSoftware/images"
 DEFAULT_VAULT_PASSWORD_FILE = Path.home() / ".config" / "cisco-dc-automation" / "vault-password"
 
@@ -178,22 +179,47 @@ def field(item: Dict[str, Any], *names: str) -> str:
     return ""
 
 
+def fetch_all(client: "NexusDashboard", path: str, key: str) -> Any:
+    """GET a collection, following ND's meta.counts.remaining paging when the first page is partial."""
+    payload = client.request("GET", path)
+    if not isinstance(payload, dict) or not isinstance(payload.get(key), list):
+        return payload
+    items = list(payload[key])
+    for _ in range(1000):
+        counts = (payload.get("meta") or {}).get("counts") or {}
+        remaining = counts.get("remaining")
+        if not isinstance(remaining, int) or remaining <= 0:
+            break
+        page = client.request("GET", f"{path}?max={max(remaining, 1)}&offset={len(items)}")
+        added = page.get(key) if isinstance(page, dict) else None
+        if not isinstance(added, list) or not added:
+            raise RuntimeError(f"ND did not return the remaining {key} for {path}")
+        items += added
+        payload = page
+    return {**payload, key: items}
+
+
 def load_switches(payload: Any) -> List[Switch]:
+    """Parse /manage/inventory/switches (the fabricSoftware/switches field names are accepted too)."""
     result = {}
     for item in walk_records(payload):
-        serial = field(item, "switchId", "serialNumber", "serial")
+        serial = field(item, "serialNumber", "switchId", "serial")
         fabric = field(item, "fabricName")
         if not serial or not fabric:
             continue
+        additional = item.get("additionalData") if isinstance(item.get("additionalData"), dict) else {}
+        if field(item, "fabricType").casefold() == "aci" or field(additional, "usage").casefold() == "aci":
+            continue
+        vpc = item.get("vpcData") if isinstance(item.get("vpcData"), dict) else {}
         result[serial] = Switch(
             serial=serial,
-            name=field(item, "switchName", "name") or serial,
-            address=field(item, "switchIp", "ipAddress", "managementIpAddress"),
-            model=field(item, "switchModel", "model", "productId"),
-            version=field(item, "switchVersion", "softwareVersion", "version"),
+            name=field(item, "hostname", "switchName", "name") or serial,
+            address=field(item, "fabricManagementIp", "switchIp", "ipAddress", "managementIpAddress"),
+            model=field(item, "model", "switchModel", "productId"),
+            version=field(item, "softwareVersion", "switchVersion", "version"),
             platform=field(item, "switchPlatform", "platform"),
-            vpc_peer=field(item, "vpcPeer"),
-            vpc_role=field(item, "vpcRole"),
+            vpc_peer=field(item, "vpcPeer") or field(vpc, "peerName"),
+            vpc_role=field(item, "vpcRole") or field(vpc, "vpcRole"),
             fabric=fabric,
         )
     return sorted(result.values(), key=lambda switch: (switch.fabric, switch.name))
@@ -204,8 +230,7 @@ def target_for(
 ) -> Optional[str]:
     model = switch.model.upper()
     version = switch.version.strip()
-    is_n9k = switch.platform.casefold() in {"n9k", "nexus 9000"} or model.startswith("N9K")
-    if not is_n9k:
+    if not is_n9k(switch):
         return None
     for rule in upgrade_rules:
         if any(fnmatchcase(model, pattern.upper()) for pattern in rule.models) and re.match(
@@ -260,6 +285,80 @@ def select_image(payload: Any, switch: Switch, target: str, image_name_override:
             "to select one eligible filename."
         )
     return candidates[0]
+
+
+def is_n9k(switch: Switch) -> bool:
+    # Nexus 9000 models include N9K-... and Silicon One names such as N9364E-SG2-O.
+    return switch.platform.casefold() in {"n9k", "nexus 9000"} or switch.model.upper().startswith("N9")
+
+
+def image_release(item: Dict[str, Any]) -> str:
+    version = field(item, "releaseVersion", "imageVersion")
+    if not version:
+        match = re.search(r"\.(\d+(?:[.(]\d+\)?)+(?:\.?I\d+[.(]\d+\)?)?)", field(item, "imageName"))
+        version = match[1] if match else ""
+    return version
+
+
+PLATFORM_FAMILIES = ("cloud-scale", "silicon-one")
+
+
+def image_family(name: str) -> str:
+    """Silicon One images are named nxos64-s1.*; every other N9K image is treated as Cloud Scale."""
+    return "silicon-one" if re.match(r"nxos64-s1[.-]", name) else "cloud-scale"
+
+
+def eligible_images(payload: Any) -> List[Dict[str, str]]:
+    """Present/verified N9K NX-OS images that ND can stage, newest release first."""
+    images = {}
+    for item in walk_records(payload):
+        name = field(item, "imageName")
+        if not name:
+            continue
+        platform = field(item, "platform").casefold()
+        present = field(item, "imagePresent").casefold()
+        subtype = field(item, "imageSubType").casefold()
+        if (platform and platform not in {"n9k", "nexus 9000"}) or (present and present not in {"present", "verified"}) \
+                or (subtype and subtype not in {"nx-os", "nxos"}):
+            continue
+        images[name] = {"name": name, "version": image_release(item), "family": image_family(name)}
+    return sorted(images.values(), key=lambda image: (version_key(image["version"]), image["name"]), reverse=True)
+
+
+def selection_key(model: str, version: str) -> Tuple[str, str]:
+    return model.strip().upper(), version.strip()
+
+
+def model_key(model: str) -> str:
+    return model.strip().upper()
+
+
+def switch_family(switch: Switch, families: Dict[str, str]) -> str:
+    family = families.get(model_key(switch.model))
+    if family is None:
+        raise ValueError(f"{switch.name}: model {switch.model} is not in the Cloud Scale / Silicon One platform table")
+    return family
+
+
+def selected_image(
+    images: Any, switch: Switch, selections: Dict[Tuple[str, str], str],
+    families: Optional[Dict[str, str]] = None,
+) -> Optional[Tuple[str, str]]:
+    """(target version, image name) chosen for the switch's model and running version, or None to skip it."""
+    name = selections.get(selection_key(switch.model, switch.version))
+    if not name or not is_n9k(switch):
+        return None
+    match = next((image for image in eligible_images(images) if image["name"] == name), None)
+    if match is None:
+        raise ValueError(
+            f"Image {name} chosen for {switch.model} {switch.version} is not a Present/Verified N9K NX-OS image in ND"
+        )
+    if families is not None and match["family"] != switch_family(switch, families):
+        raise ValueError(
+            f"Image {name} is a {match['family']} image but {switch.name} ({switch.model}) is "
+            f"{switch_family(switch, families)}"
+        )
+    return match["version"], name
 
 
 REQUESTED_CHECK_NAMES = (
@@ -427,20 +526,35 @@ def make_plan(
     group_name: str, members: Sequence[Switch], checks: Sequence[Dict[str, Any]], images: Any,
     upgrade_rules: Sequence[UpgradeRule] = DEFAULT_UPGRADE_RULES,
     image_mappings: Optional[Dict[str, str]] = None,
+    image_selections: Optional[Dict[Tuple[str, str], str]] = None,
+    platform_families: Optional[Dict[str, str]] = None,
 ) -> Optional[Plan]:
-    targets = [target_for(switch, upgrade_rules) for switch in members]
+    if platform_families is not None:
+        mixed = sorted({switch_family(switch, platform_families) for switch in members})
+        if len(mixed) > 1:
+            raise ValueError(f"Update group {group_name} mixes {' and '.join(mixed)} switches")
+    if image_selections is not None:
+        chosen = [selected_image(images, switch, image_selections, platform_families) for switch in members]
+        targets = [entry[0] if entry else None for entry in chosen]
+    else:
+        chosen = None
+        targets = [target_for(switch, upgrade_rules) for switch in members]
     if not any(targets):
         return None
     outside = [switch.name for switch, target in zip(members, targets) if not target]
     if outside:
-        raise ValueError(f"Update group {group_name}: {', '.join(outside)} outside the N9K upgrade rules")
+        reason = "have no upgrade image selected" if chosen is not None else "are outside the N9K upgrade rules"
+        raise ValueError(f"Update group {group_name}: {', '.join(outside)} {reason}")
     fabrics = sorted({switch.fabric for switch in members})
     if len(fabrics) != 1:
         raise ValueError(f"Update group {group_name} spans fabrics: {', '.join(fabrics)}")
-    images_by_switch = {
-        switch.name: select_image(images, switch, target, (image_mappings or {}).get(target))
-        for switch, target in zip(members, targets)
-    }
+    if chosen is not None:
+        images_by_switch = {switch.name: entry[1] for switch, entry in zip(members, chosen)}
+    else:
+        images_by_switch = {
+            switch.name: select_image(images, switch, target, (image_mappings or {}).get(target))
+            for switch, target in zip(members, targets)
+        }
     if len(set(images_by_switch.values())) != 1:
         detail = ", ".join(f"{name}={image}" for name, image in images_by_switch.items())
         raise ValueError(f"Update group {group_name} needs different images: {detail}")
@@ -470,6 +584,8 @@ def split_update_groups(
     groups: Sequence[Tuple[str, Sequence[Switch]]], checks: Sequence[Dict[str, Any]], images: Any,
     upgrade_rules: Sequence[UpgradeRule] = DEFAULT_UPGRADE_RULES,
     image_mappings: Optional[Dict[str, str]] = None,
+    image_selections: Optional[Dict[Tuple[str, str], str]] = None,
+    platform_families: Optional[Dict[str, str]] = None,
 ) -> List[Tuple[str, Sequence[Switch]]]:
     used = {name for name, _ in groups}
     if len(used) != len(groups):
@@ -486,7 +602,7 @@ def split_update_groups(
             result.append((name, members))
             continue
         # Splitting checks must not hide invalid fabric, image, or upgrade-rule mixtures.
-        make_plan(name, members, [], images, upgrade_rules, image_mappings)
+        make_plan(name, members, [], images, upgrade_rules, image_mappings, image_selections, platform_families)
         mixed_vpc = len({switch.is_vpc for switch in members}) > 1
         split_names = []
         for subset in partitions.values():
@@ -579,10 +695,29 @@ def resolve_existing_groups(
     return groups, snapshots
 
 
+EXECUTION_MODES = ("serial", "parallel")
+
+
+def check_parallel_vpc(plans: Sequence[Plan], execution: str) -> None:
+    """Parallel execution reloads every member of a group together, so vPC peers must not share a group."""
+    if execution != "parallel":
+        return
+    for plan in plans:
+        names = {switch.name.casefold() for switch in plan.switches} | {switch.serial.casefold() for switch in plan.switches}
+        for switch in plan.switches:
+            peer = switch.vpc_peer.casefold()
+            if peer and peer in names:
+                raise ValueError(
+                    f"Update group {plan.group_name} contains vPC peers {switch.name} and {switch.vpc_peer}; "
+                    "parallel execution would upgrade both at the same time. Put each peer in a different "
+                    "group or choose serial execution."
+                )
+
+
 def submit_plans(
     client: NexusDashboard, plans: Sequence[Plan], checks: Sequence[Dict[str, Any]],
     attach_by_name: Dict[Tuple[str, str], Sequence[str]], pre_report: bool, workers: int,
-    snapshots: Dict[Tuple[str, str], List[str]],
+    snapshots: Dict[Tuple[str, str], List[str]], execution: str = "serial",
 ) -> None:
     def submit(plan: Plan) -> None:
         worker = client.fork()
@@ -598,7 +733,7 @@ def submit_plans(
                     name = update_group_name(other)
                     if name and name != plan.group_name and set(group_member_ids(other)).intersection(attach_by_name[key]):
                         raise ValueError(f"Cannot move switches from existing group {name} into {plan.group_name}")
-            apply_plan(worker, plan, checks, attach_by_name[key], pre_report)
+            apply_plan(worker, plan, checks, attach_by_name[key], pre_report, execution)
             print(f"Staging requested for update group {plan.group_name} ({len(plan.switches)} switches)", flush=True)
         finally:
             worker.session.close()
@@ -659,6 +794,7 @@ def apply_plan(
     checks: Sequence[Dict[str, Any]],
     attach_serials: Sequence[str],
     run_pre_report: bool = False,
+    execution: str = "serial",
 ) -> None:
     fabric = plan.fabric
     if attach_serials:
@@ -681,7 +817,7 @@ def apply_plan(
         {
             "analysis": "noAnalysis",
             "contingency": "pause",
-            "execution": "serial",
+            "execution": execution,
             "isDisruptiveUpdate": True,
             "isMaintenance": True,
             "reportSelection": "advanced",
@@ -752,6 +888,35 @@ def load_upgrade_rules(raw: Any) -> Tuple[UpgradeRule, ...]:
     return tuple(rules)
 
 
+def load_image_selections(raw: Any) -> Dict[Tuple[str, str], str]:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("image_selections must be a nonempty list")
+    selections = {}
+    for entry in raw:
+        if not isinstance(entry, dict) or set(entry) != {"model", "version", "image"}:
+            raise ValueError("Each image_selections entry requires only model, version, and image")
+        if any(not isinstance(entry[key], str) or not entry[key].strip() for key in entry):
+            raise ValueError("image_selections values must be nonempty strings")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.()-]*\.bin", entry["image"]):
+            raise ValueError(f"image_selections image {entry['image']!r} must be an exact .bin filename, not a path")
+        key = selection_key(entry["model"], entry["version"])
+        if key in selections:
+            raise ValueError(f"Duplicate image selection for {entry['model']} {entry['version']}")
+        selections[key] = entry["image"]
+    return selections
+
+
+def load_platform_families(raw: Any) -> Dict[str, str]:
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("platform_families must be a nonempty mapping of switch model to cloud-scale or silicon-one")
+    families = {}
+    for model, family in raw.items():
+        if not isinstance(model, str) or not model.strip() or family not in PLATFORM_FAMILIES:
+            raise ValueError(f"platform_families[{model!r}] must be one of: {', '.join(PLATFORM_FAMILIES)}")
+        families[model_key(model)] = family
+    return families
+
+
 def apply_config(args: argparse.Namespace) -> argparse.Namespace:
     settings = {}
     selectors = {}
@@ -759,6 +924,8 @@ def apply_config(args: argparse.Namespace) -> argparse.Namespace:
     args.existing_groups = []
     args.upgrade_rules = DEFAULT_UPGRADE_RULES
     args.image_mappings = {}
+    args.image_selections = None
+    args.platform_families = None
     if args.config:
         try:
             with args.config.expanduser().open(encoding="utf-8") as stream:
@@ -768,11 +935,21 @@ def apply_config(args: argparse.Namespace) -> argparse.Namespace:
         if not isinstance(document, dict):
             raise ValueError("Input sheet must be a YAML mapping")
         if set(document) - {"nexus_dashboard", "switches", "update_groups", "upgrade_rules", "image_mappings",
-                            "existing_groups", "parallel_groups"}:
+                            "image_selections", "platform_families", "existing_groups", "parallel_groups",
+                            "execution"}:
             raise ValueError(
                 "Input sheet accepts only nexus_dashboard, switches, update_groups, upgrade_rules, "
-                "image_mappings, existing_groups, and parallel_groups sections"
+                "image_mappings, image_selections, platform_families, existing_groups, parallel_groups, "
+                "and execution sections"
             )
+        if "image_selections" in document:
+            if "upgrade_rules" in document or "image_mappings" in document:
+                raise ValueError("image_selections cannot be combined with upgrade_rules or image_mappings")
+            args.image_selections = load_image_selections(document["image_selections"])
+        if "platform_families" in document:
+            if "image_selections" not in document:
+                raise ValueError("platform_families requires image_selections")
+            args.platform_families = load_platform_families(document["platform_families"])
         if "upgrade_rules" in document:
             args.upgrade_rules = load_upgrade_rules(document["upgrade_rules"])
         if "image_mappings" in document:
@@ -810,9 +987,15 @@ def apply_config(args: argparse.Namespace) -> argparse.Namespace:
             raise ValueError("Input sheet contains unsupported settings; plaintext passwords are not supported")
         if args.parallel_groups is None:
             args.parallel_groups = document.get("parallel_groups", 10)
+        if args.execution is None:
+            args.execution = document.get("execution", "serial")
 
     if args.parallel_groups is None:
         args.parallel_groups = 10
+    if args.execution is None:
+        args.execution = "serial"
+    if args.execution not in EXECUTION_MODES:
+        raise ValueError("execution must be serial or parallel")
     if isinstance(args.parallel_groups, bool) or not isinstance(args.parallel_groups, int) or not 1 <= args.parallel_groups <= 10:
         raise ValueError("parallel_groups must be an integer from 1 to 10")
 
@@ -885,6 +1068,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--apply", action="store_true", help="Create groups and stage images; default only plans")
     parser.add_argument("--parallel-groups", type=int, help="Concurrent group API workflows, 1-10 (default: 10)")
+    parser.add_argument(
+        "--execution", choices=EXECUTION_MODES,
+        help="How ND upgrades the switches inside each update group (default: serial; YAML: execution)",
+    )
     tls = parser.add_mutually_exclusive_group()
     tls.add_argument("--insecure", action="store_true", default=None, help="Skip TLS certificate verification")
     tls.add_argument("--verify-tls", action="store_false", dest="insecure", default=None, help="Verify TLS even if disabled in YAML")
@@ -929,9 +1116,9 @@ def main() -> int:
             args.request_timeout,
             args.domain,
         )
-        switches = load_switches(client.request("GET", SWITCHES))
+        switches = load_switches(fetch_all(client, INVENTORY, "switches"))
         if not switches:
-            raise ValueError("ND returned no switches from /manage/fabricSoftware/switches")
+            raise ValueError(f"ND returned no NX-OS switches from {INVENTORY}")
         snapshots = {}
         if args.existing_groups:
             groups, snapshots = resolve_existing_groups(client, switches, args.existing_groups)
@@ -943,12 +1130,16 @@ def main() -> int:
         if len(set(serials)) != len(serials):
             raise ValueError("A switch is listed in more than one update group")
         current_checks, checks = load_check_catalog(client)
-        images = client.request("GET", IMAGES)
+        images = fetch_all(client, IMAGES, "uploadedImages")
         if not args.existing_groups:
-            groups = split_update_groups(groups, checks, images, args.upgrade_rules, args.image_mappings)
+            groups = split_update_groups(groups, checks, images, args.upgrade_rules, args.image_mappings,
+                                         image_selections=args.image_selections,
+                             platform_families=args.platform_families)
         plans = []
         for name, members in groups:
-            plan = make_plan(name, members, checks, images, args.upgrade_rules, args.image_mappings)
+            plan = make_plan(name, members, checks, images, args.upgrade_rules, args.image_mappings,
+                             image_selections=args.image_selections,
+                             platform_families=args.platform_families)
             if plan is None:
                 if args.existing_groups:
                     raise ValueError(f"Existing group {name} is outside the configured N9K upgrade rules")
@@ -991,7 +1182,8 @@ def main() -> int:
                     if other_name != plan.group_name and set(group_member_ids(other)).intersection(attach_by_name[key]):
                         raise ValueError(f"Cannot move switches from existing group {other_name} into {plan.group_name}")
 
-        print("Planned staging:")
+        check_parallel_vpc(plans, args.execution)
+        print(f"Planned staging (switch execution within each group: {args.execution}):")
         for plan in plans:
             print(
                 f"group={plan.group_name} fabric={plan.fabric} -> {plan.target_version} "
@@ -1008,13 +1200,15 @@ def main() -> int:
             "default checks remain unchanged"
         )
         checks = ensure_check_catalog(client, current_checks, checks)
-        plans = [make_plan(name, members, checks, images, args.upgrade_rules, args.image_mappings)
+        plans = [make_plan(name, members, checks, images, args.upgrade_rules, args.image_mappings,
+                           image_selections=args.image_selections,
+                             platform_families=args.platform_families)
                  for name, members in groups]
         plans = [plan for plan in plans if plan is not None]
         print(f"Submitting up to {args.parallel_groups} group workflows concurrently; "
               "ND completion is not monitored.", flush=True)
         submit_plans(client, plans, checks, attach_by_name, args.run_pre_report,
-                     args.parallel_groups, snapshots)
+                     args.parallel_groups, snapshots, args.execution)
         print("Staging requests submitted. The NX-OS upgrade was not started.")
         return 0
     except (requests.RequestException, RuntimeError, ValueError, OSError) as exc:

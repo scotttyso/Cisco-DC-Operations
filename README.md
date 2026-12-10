@@ -41,10 +41,13 @@ source-bundle downloads, backups, installation, and validation.
 
 ### Navigation
 
-Top-level tabs are alphabetical: **APICs**, **Nexus Dashboards**, **Operations**,
-and **Upgrades**. Under **Upgrades**, the **Upgrade workflow** dropdown selects
-**ACI Checks**, **NX-OS / Bootflash**, or **NX-OS / ND Staging**. ACI checks remains
-the default workflow. Forms keep their state while switching workflows.
+Top-level tabs are alphabetical: **APICs**, **Documentation**, **Nexus Dashboards**,
+**Operations**, and **Upgrades**. **Documentation** is the page shown after sign-in: its
+Start Here guide explains that the APIC and Nexus Dashboard inventories must be added before
+Operations and Upgrades work, and links to a guide for every tab and workflow (the Markdown
+sources are in [docs/ui/](docs/ui/)). Under **Upgrades**, the **Upgrade workflow** dropdown
+selects **ACI / APIC Checks**, **ACI / Switch Validations**, **NX-OS / Bootflash**, or
+**NX-OS / Upgrade Staging**. Forms keep their state while switching workflows.
 The separate **Operations** dropdown continues to select day-to-day tools.
 
 ### Theme and Accounts
@@ -85,7 +88,7 @@ or snapshots are removed by this migration.
 3. **Login domain** defaults to `local`. To use a different domain or
   account on one APIC, enable **Override shared credentials** and save that
   server's account. Disable the override to inherit the shared account again.
-4. On **Upgrades / ACI Checks**, select the APIC. The workflow reads the shared
+4. On **Upgrades / ACI / Switch Validations** (or **ACI / APIC Checks**), select the APIC. The workflow reads the shared
   account or its explicit override; no duplicate password input is required.
   Saved passwords remain blank in editors; blank password fields preserve an
   existing account on an unchanged target. Changed usernames require passwords.
@@ -134,6 +137,25 @@ Passwords are not put in SSH command arguments, global environment variables,
 snapshots, or session logs. Commands remain guarded read-only commands; only temporary
 CLI paging/width settings are sent for capture. Both hops are closed afterward.
 The jump path has mock coverage but has not been certified against live ND/ACI.
+
+### ACI / APIC Checks
+
+**Upgrades / ACI / APIC Checks** runs Cisco's open-source
+[ACI Pre-Upgrade Validation Script](https://github.com/datacenter/ACI-Pre-Upgrade-Validation-Script)
+against a saved APIC. The script only works on an APIC (it queries the local API with `icurl`),
+so the page copies the bundled copy in `aci-scripts/` to `/data/techsupport` on the APIC over
+SFTP, runs it over SSH with a pseudo-terminal, answers its username/password prompts so the
+password never appears on a command line, streams the output, downloads the result bundle, and
+removes the files it copied. Choose the target version from the APIC's firmware repository (**Load
+versions from APIC**) or type one; **API checks only** skips the checks that SSH to nodes.
+The script's Python dependencies (`six`, `pexpect`) are in `requirements.txt`. `DC_ACI_SCRIPTS_DIR`
+can override the bundled directory.
+
+The bundled script version is recorded in `aci-scripts/PUV_VERSION`. The release workflow runs
+`automation-appliance/scripts/update_puv_script.py --check` and **fails if upstream has published a
+newer release**, so each release ships the latest script. To update, run
+`python automation-appliance/scripts/update_puv_script.py`, review the diff, run the tests, and commit.
+The script is Apache-2.0 licensed; its license is bundled and noted in `NOTICE.txt`.
 
 ### ACI Diagnostics
 
@@ -282,6 +304,8 @@ ambiguous physical-member mapping is an **ERROR**, not a guessed match.
 their physical members using each capture's `show port-channel summary`, so
 port-channel renumbering after a reboot is not reported as a MAC move. If a
 capture has no usable port-channel summary, the raw `poN` name is compared.
+Differences print the port-channel with its members, e.g. `po4 (Ethernet1/29, Ethernet1/30)`;
+this is display only and never affects the match.
 Include both commands in custom leaf command lists for this comparison.
 Other commands use whitespace-trimmed,
 order-sensitive text diffs. **REVIEW** means output changed, not necessarily that
@@ -332,13 +356,36 @@ are unchanged. Authentication protection is per job, not a cross-job lockout gua
 
 ### NX-OS Upgrade Workflows
 
-- **NX-OS / ND staging** invokes `nd_stage_nexus_updates.py`. Select a saved dashboard
-  and choose **Named update groups**, **Per-switch groups**, or **Existing update groups**. Named groups have
-  an **Update group name** and a **Member switches** list; use **Add update group**
-  for multiple groups, or the remove icon to discard one. Members accept names,
-  IPs, or serials separated by commas, spaces, or newlines. Per-switch mode retains
-  the original single switch-list workflow. Its login/domain/TLS settings come
-  from Nexus Dashboards. The default is plan-only. Applying
+- **NX-OS / Upgrade Staging** invokes `nd_stage_nexus_updates.py`. Select a saved dashboard and click
+  **Connect dashboard**, as in Push Telemetry. The WebUI reads the switch inventory
+  (`/api/v1/manage/inventory/switches`: model and running software version), the available
+  images (`/api/v1/manage/fabricSoftware/images`), and the existing update groups. No YAML needs
+  to be entered. Then choose how to group switches:
+  - **Named update groups:** pick a **Fabric**, tick its switches, type an **Update group name**,
+    and click **Add update group**. Pick another fabric to add more groups; remove icons discard one.
+  - **Per-switch groups:** pick a **Fabric**, tick its switches, and click **Add switches**. Each switch
+    gets its own group named from the switch name (and serial suffix). Pick another fabric to add
+    more switches.
+  - **Existing update groups:** tick the groups to reuse and optionally add switches from the same
+    fabric (see below).
+
+  **Cloud Scale vs Silicon One:** ND does not say which NX-OS image family (`nxos64-cs` or
+  `nxos64-s1`) a model needs, so the **Nexus Dashboards** tab has a **Switch platforms** table. Choose a
+  dashboard and click **Pull models from inventory** to list every model in ND inventory; new models
+  default to **Cloud Scale**, so switch Silicon One models (for example `N9364E-SG2-O`) to
+  **Silicon One**. You can also type a model you plan to deploy. Existing choices are never changed by
+  a later pull. NX-OS / Upgrade Staging reads this table when you connect: switches whose model is not in
+  the table cannot be selected, a named or existing update group cannot mix the two families, and each
+  menu only lists images of the model's family. Images named `nxos64-s1.*` are Silicon One; all other
+  N9K images (including `nxos64-cs.*` and `nxos.9.*`) are Cloud Scale. The script re-checks this from
+  the `platform_families` section the UI sends.
+
+  For every distinct **switch model and running software version** among the selected switches, a menu
+  lists the matching Present/Verified N9K NX-OS images found in ND (newest first) plus **Do not upgrade**. Choose one
+  for each before running. All switches in a group must resolve to the same image, so put switches that
+  need different images in different groups. ND does not report which image suits which model, so
+  confirm each choice (for example `nxos64-cs` versus `nxos64-s1` images) against Cisco's release notes.
+  Login/domain/TLS settings come from Nexus Dashboards. The default is plan-only. Applying
   creates/reuses update groups, attaches checks, and requests staging; it does not
   start the NX-OS install.
 
@@ -349,18 +396,23 @@ Custom checks are prepared once before the parallel work. Each workflow has an
 isolated authenticated HTTP session. Failures identify the affected groups and
 make the job fail; other groups may already have been staged. There is no automatic
 rollback. This limits concurrent submissions, **not** actively running ND jobs;
-the script does not wait for ND completion or start NX-OS installation. Switch
-execution within each group remains serial. Confirm suitable capacity for your
-ND appliance. CLI YAML accepts `parallel_groups: 10`; `--parallel-groups 1`
-overrides YAML.
+the script does not wait for ND completion or start NX-OS installation. Confirm
+suitable capacity for your ND appliance. CLI YAML accepts `parallel_groups: 10`;
+`--parallel-groups 1` overrides YAML.
 
-In **Existing update groups**, click **Load existing update groups** to fetch
-groups and their switch members from the selected saved dashboard. Groups are
-identified by fabric and name, including matching names in different fabrics.
-Select the groups to reuse and optionally enter **Additional switches** using
-names, addresses, or serials. All current members are retained. Changing dashboards
-clears the selection. Membership is re-fetched during planning and immediately
-before applying; changes require reloading the groups. Additions must share the
+**Switch execution within each group** is a separate setting that is written to each ND
+update group's `execution` field. The UI default is **Parallel** (the group's switches
+upgrade together, which saves time); **Serial** upgrades them one at a time and is the
+script's default for CLI use (`execution: serial|parallel` in YAML, `--execution` on the
+command line). With Parallel the job refuses any group containing both peers of a vPC pair,
+because both would reload at once; place each peer in a different group or use Serial.
+
+In **Existing update groups**, the groups and their switch members are loaded from the
+dashboard when you click **Connect dashboard**. Groups are identified by fabric and name,
+including matching names in different fabrics. Select the groups to reuse and optionally pick
+**Additional switches** from the same fabric. All current members are retained. Changing
+dashboards clears the selection. Membership is re-fetched during planning and immediately
+before applying; changes require reconnecting. Additions must share the
 fabric, target image, upgrade eligibility, and checks. Existing groups are never
 automatically split, and switches in another group are not silently moved.
 ND's `None` placeholder represents unassigned switches, not an existing update
@@ -369,49 +421,19 @@ CLI configurations can use `existing_groups` instead of `update_groups` or
 `switches.hosts`; see the commented example in
 [the ND input sheet](examples/nexus_dashboard/nxos_update_groups.example.yaml).
 
-The **Upgrade rules YAML** editor is prefilled with the current default rules and
-retains edits in your browser session. Its `upgrade_rules` list replaces all
-defaults for both plan and apply; the first matching rule wins. Model patterns
-are case-insensitive shell-style patterns; only N9K devices are eligible. Quote
-source/target versions. A source of `"10.6"` matches `10.6(3)` and `10.6.3`, not `10.60`.
-For legacy I-train images, use the complete dotted target release in both the
-rule and image-mapping key: `target_version: "7.0.3.I7.10"` and
-`"7.0.3.I7.10": nxos.7.0.3.I7.10.bin`. A target of `"7.0.3"` does not
-select I7.10 or I7.3. Verify the supported upgrade path for the specific model.
-For example, append this entry to the editor's list for that model:
+The WebUI sends the chosen images to the script as an `image_selections` list (model, running
+version, image filename), which replaces the script's `upgrade_rules` and `image_mappings`.
+Models and versions are matched exactly as ND reports them (for example `N9K-C9336C-FX2` and
+`10.6(3)`). A switch whose model/version has no image, or **Do not upgrade**, is skipped, but a
+group mixing upgraded and skipped switches is rejected. A chosen image must still be a
+Present/Verified N9K NX-OS image in ND. Standalone CLI configs can keep using the original
+`upgrade_rules` (first matching rule wins; model patterns are case-insensitive shell-style
+patterns; only N9K devices are eligible; quote versions) with optional `image_mappings`, or use
+`image_selections`, but not both. For legacy I-train images use the complete dotted target
+release, for example `target_version: "7.0.3.I7.10"` and `"7.0.3.I7.10": nxos.7.0.3.I7.10.bin`.
+Verify the supported upgrade path for the specific model before running.
 
-```yaml
-  - models: ["N9K-C93240YC-FX2"]
-    source_version: "10.6"
-    target_version: "10.6.4"
-```
-
-Verify your supported upgrade path and target before running. The target image
-must be uploaded to ND. Invalid YAML or malformed/empty rules block the job
-before launching a process. Standalone CLI configs can also include
-`upgrade_rules`; omitting the section preserves the original defaults.
-
-The **Image mappings YAML** editor optionally pins each target version to an
-exact uploaded ND filename. Edits are retained in your browser session and
-included in both plan and apply jobs. For example:
-
-```yaml
-image_mappings:
-  "9.3.16": nxos.9.3.16.bin
-  "10.3.10": nxos64-cs.10.3.10.M.bin
-  "10.6.4": nxos64-cs.10.6.4.M.bin
-```
-
-Use `image_mappings: {}` for automatic selection, or list only the targets
-requiring explicit selection. Mapping keys must exactly match the rule's
-target version; filenames are case-sensitive. Both **Present** and **Verified**
-images are eligible. A mapping disambiguates filenames but never bypasses
-release/platform/subtype/availability checks: missing, incompatible, or
-unavailable mapped images stop the job. Without a mapping, ambiguous matches
-still stop execution. Errors list matching-release catalog entries and statuses.
-Standalone CLI configs accept the same optional `image_mappings` section.
-
-Named mode generates `update_groups` rather than `switches.hosts`; inactive-mode
+Named mode generates `update_groups` (members are ND serial numbers) rather than `switches.hosts`; inactive-mode
 fields are ignored. Names must be unique and contain 1-48 letters, digits,
 underscores, or hyphens. Empty groups and repeated switch selectors across groups
 are rejected before launching the job. ND inventory resolution also rejects the

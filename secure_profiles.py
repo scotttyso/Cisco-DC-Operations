@@ -45,6 +45,16 @@ def normalize_apic(address: str) -> str:
     return parsed.netloc.lower()
 
 
+PLATFORM_FAMILIES = ("cloud-scale", "silicon-one")
+
+
+def normalize_switch_model(value: str) -> str:
+    model = (value or "").strip().upper()
+    if not re.fullmatch(r"[A-Z0-9][A-Z0-9_.-]{0,63}", model):
+        raise ValueError("Enter a switch model such as N9K-C9336C-FX2 (letters, digits, '.', '_' or '-')")
+    return model
+
+
 def normalize_dns_domain(value: str) -> str:
     value = value.strip().strip(".").lower()
     if value and (len(value) > 253 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
@@ -119,6 +129,8 @@ class ProfileStore:
                     issuer TEXT NOT NULL, subject TEXT NOT NULL, username TEXT NOT NULL UNIQUE,
                     preferred_username TEXT NOT NULL, display_name TEXT NOT NULL,
                     PRIMARY KEY (issuer, subject));
+                CREATE TABLE IF NOT EXISTS switch_platforms (
+                    model TEXT PRIMARY KEY, family TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS nexus_dashboards (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, address TEXT NOT NULL,
                     domain TEXT NOT NULL, verify_tls INTEGER NOT NULL);
@@ -325,6 +337,33 @@ class ProfileStore:
             return {"username": username, "role": user["role"],
                     "auth_version": user["auth_version"], "theme": user["theme"],
                     "display_name": display_name}
+
+    def switch_platforms(self) -> dict[str, str]:
+        with self.connection() as database:
+            return {row["model"]: row["family"] for row in database.execute(
+                "SELECT model, family FROM switch_platforms ORDER BY model")}
+
+    def set_switch_platform(self, model: str, family: str) -> str:
+        model = normalize_switch_model(model)
+        if family not in PLATFORM_FAMILIES:
+            raise ValueError("Platform must be Cloud Scale or Silicon One")
+        with self.connection() as database:
+            database.execute("INSERT OR REPLACE INTO switch_platforms VALUES (?, ?)", (model, family))
+        return model
+
+    def add_switch_platforms(self, models: list[str]) -> list[str]:
+        """Add models that are not listed yet as Cloud Scale; existing choices are never changed."""
+        added = []
+        with self.connection() as database:
+            for model in dict.fromkeys(normalize_switch_model(value) for value in models):
+                if database.execute("INSERT OR IGNORE INTO switch_platforms VALUES (?, 'cloud-scale')",
+                                    (model,)).rowcount:
+                    added.append(model)
+        return added
+
+    def delete_switch_platform(self, model: str) -> None:
+        with self.connection() as database:
+            database.execute("DELETE FROM switch_platforms WHERE model = ?", (normalize_switch_model(model),))
 
     def apics(self) -> list[dict]:
         with self.connection() as database:

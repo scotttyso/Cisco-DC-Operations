@@ -18,6 +18,19 @@ parallel_groups: 10
 #     members: [FDO12345678, FDO12345679]
 #     add_hosts: [leaf103]  # Optional additions; use [] for no additions.
 
+# Alternative to upgrade_rules/image_mappings (this is what the WebUI sends): one exact image per
+# switch model and running version, as reported by ND inventory. Cannot be combined with
+# upgrade_rules or image_mappings.
+# image_selections:
+#   - model: N9K-C9336C-FX2
+#     version: 10.6(3)
+#     image: nxos64-cs.10.6.4.M.bin
+# Optional with image_selections: model -> cloud-scale | silicon-one. Rejects update groups that mix
+# the two and images of the wrong family (nxos64-s1.* is silicon-one; all others are cloud-scale).
+# platform_families:
+#   N9K-C9336C-FX2: cloud-scale
+#   N9364E-SG2-O: silicon-one
+
 # Optional: replaces all built-in rules. First matching rule wins; N9K only.
 # Quote versions. Omit this section to use these defaults automatically.
 upgrade_rules:

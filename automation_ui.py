@@ -13,9 +13,11 @@ import queue
 import requests
 import sqlite3
 import threading
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 from urllib.parse import urlsplit
 
@@ -31,16 +33,17 @@ from nicegui import app, run, ui
 
 from aci_checks import (ATTENTION_STATES, capture_snapshot, delete_old_snapshots, filter_results, load_snapshots,
                         save_snapshot, snapshot_results, ssh_diagnostic_report, summarize_results)
-from aci_ifstatus_common import (DIAGNOSTIC_COMMANDS, ROLE_COMMANDS, CaptureCancelled,
-                               check_capture_cancelled, command_label, validate_role_commands)
+import aci_puv
+from aci_ifstatus_common import (DIAGNOSTIC_COMMANDS, ROLE_COMMANDS, ApicClient, CaptureCancelled,
+                               aci_login_username, check_capture_cancelled, command_label, validate_role_commands)
 from oidc_auth import OIDCLoginError, create_oidc_client, role_from_claims
-from nxos_jobs import NXJob, nd_switch_selection
+from nxos_jobs import NXJob, nd_image_selections, nd_switch_selection
 from nd_interfaces import InterfaceDescriptions, filter_interface_rows, nd_helpers, validate_description
 from nd_telemetry import TelemetryPush, push_plans, selected_switches, telemetry_selection, validate_switch_username
 from interface_description_table import InterfaceDescriptionTable
 from release_updates import (installed_version, install_instructions, latest_release, latest_update_log,
                              request_update, updater_available)
-from secure_profiles import ProfileStore, normalize_apic, profile_credential_values
+from secure_profiles import PLATFORM_FAMILIES, ProfileStore, normalize_apic, profile_credential_values
 
 
 STORE: ProfileStore
@@ -60,6 +63,12 @@ body.body--dark {background:var(--workspace);color:var(--ink);}
 .heading {font-size:24px;font-weight:600;margin:0;line-height:1.3;}
 .section-title {font-size:17px;font-weight:600;}
 .muted {color:var(--muted);font-size:13px;}
+.doc-content h1 {font-size:28px;font-weight:600;line-height:1.3;margin:0 0 12px;}
+.doc-content h2 {font-size:20px;font-weight:600;line-height:1.3;margin:26px 0 8px;}
+.doc-content p,.doc-content li {font-size:15px;line-height:1.6;}
+.doc-content table {border-collapse:collapse;margin:8px 0;}
+.doc-content th,.doc-content td {border:1px solid var(--border);padding:6px 12px;text-align:left;}
+.section-expansion > .q-expansion-item__container > .q-item .q-item__label {font-size:17px;font-weight:600;}
 .workspace-tabs {width:100%;margin-top:20px;border-bottom:1px solid var(--border);}
 .q-tab {text-transform:none;letter-spacing:0;min-height:48px;}
 .q-tab-panel {padding:24px 0;}
@@ -1073,158 +1082,327 @@ def aci_panel(apic_selector):
     return apic_changed
 
 
-def nd_upgrade_rules_yaml(text: str) -> dict:
-    try:
-        document = yaml.safe_load(text)
-    except yaml.YAMLError:
-        raise ValueError("Invalid upgrade rules YAML") from None
-    if not isinstance(document, dict) or set(document) != {"upgrade_rules"}:
-        raise ValueError("Upgrade rules YAML requires only an upgrade_rules list")
-    nd_helpers()["load_upgrade_rules"](document["upgrade_rules"])
-    return document
+ND_SKIP_IMAGE = "skip"
+FAMILY_LABELS = {"cloud-scale": "Cloud Scale", "silicon-one": "Silicon One"}
 
 
-def nd_image_mappings_yaml(text: str) -> dict:
-    try:
-        document = yaml.safe_load(text)
-    except yaml.YAMLError:
-        raise ValueError("Invalid image mappings YAML") from None
-    if not isinstance(document, dict) or set(document) != {"image_mappings"}:
-        raise ValueError("Image mappings YAML requires only an image_mappings mapping")
-    nd_helpers()["load_image_mappings"](document["image_mappings"])
-    return document
+def nd_staging_selector():
+    """Connect to Nexus Dashboard, then build the update groups and a per-model image choice for staging."""
+    state = {"profile": None, "switches": [], "images": [], "groups": [], "families": {}, "busy": False}
+    pending = {"named": [], "per_switch": []}
+    choices = {}
+    existing = []
+
+    def shared_family(serials, label):
+        known = known_switches()
+        families = {known[serial]["family"] if serial in known else None for serial in serials}
+        if None in families:
+            raise ValueError(f"{label}: a switch model is not in the platform table")
+        if len(families) > 1:
+            raise ValueError(f"{label}: Cloud Scale and Silicon One switches cannot share an update group")
+        return next(iter(families), None)
+
+    def current_profile():
+        profile = next((entry for entry in STORE.dashboards() if entry["id"] == nd_profile.value), None)
+        if profile is None:
+            raise ValueError("Select a Nexus Dashboard appliance")
+        return profile
+
+    def connected_profile():
+        profile = current_profile()
+        if profile != state["profile"]:
+            raise ValueError("Connect to the selected Nexus Dashboard before continuing")
+        return profile
+
+    def known_switches():
+        return {entry["serial"]: entry for entry in state["switches"]}
+
+    def reset(message="Not connected"):
+        state.update(profile=None, switches=[], images=[], groups=[], families={})
+        for groups in pending.values():
+            groups.clear()
+        choices.clear()
+        existing.clear()
+        fabric.set_options([], value=None)
+        switch_table.rows = []
+        switch_table.selected = []
+        switch_table.update()
+        existing_container.clear()
+        pending_container.clear()
+        image_container.clear()
+        status.text = message
+
+    def dashboard_changed():
+        owner()
+        if not state["busy"]:
+            reset()
+
+    def chosen_serials():
+        if group_mode.value == "existing":
+            serials = []
+            for group in existing:
+                if group["selected"].value:
+                    serials += group["members"] + list(group["additions"].value or [])
+            return list(dict.fromkeys(serials))
+        return [serial for group in pending[group_mode.value] for serial in group["serials"]]
+
+    def model_versions():
+        known = known_switches()
+        combos = {}
+        for serial in chosen_serials():
+            if serial in known:
+                combos.setdefault((known[serial]["model"], known[serial]["version"]), []).append(known[serial]["name"])
+        return combos
+
+    def render_images():
+        image_container.clear()
+        combos = model_versions()
+        with image_container:
+            if not combos:
+                ui.label("Add switches to choose their upgrade images.").classes("muted")
+                return
+            ui.label("Upgrade image for each switch model and running software version").classes("section-title")
+            ui.label("Choose the image for each model/version pair below; its switches are upgraded to it.").classes("muted")
+            if not state["images"]:
+                ui.label("ND has no Present/Verified NX-OS images to stage; upload one to Nexus Dashboard first."
+                         ).classes("text-negative")
+            for key, names in sorted(combos.items()):
+                model, version = key
+                family = state["families"].get(model.strip().upper())
+                options = {ND_SKIP_IMAGE: "Do not upgrade",
+                           **{image["name"]: f"{image['version']} | {image['name']}"
+                              for image in state["images"] if image["family"] == family}}
+                value = choices.get(key) if choices.get(key) in options else None
+                select = ui.select(options, value=value, label=(
+                    f"{model} ({FAMILY_LABELS.get(family, '?')}) running {version} ({len(names)} switch(es))")
+                ).props("outlined dense").classes("w-full")
+                select.tooltip(", ".join(sorted(names)))
+                select.on_value_change(lambda event, key=key: choices.__setitem__(key, event.value))
+
+    def render_pending():
+        pending_container.clear()
+        known = known_switches()
+        with pending_container:
+            for group in pending[group_mode.value] if group_mode.value in pending else []:
+                names = ", ".join(known[serial]["name"] for serial in group["serials"] if serial in known)
+
+                def remove(group=group):
+                    pending[group_mode.value].remove(group)
+                    refresh_table()
+                    render_pending()
+                    render_images()
+
+                with ui.row().classes("w-full items-center no-wrap gap-2"):
+                    ui.label(f"{group['name']} | {group['fabric']} | {names}").classes("flex-1")
+                    ui.button(icon="delete_outline", on_click=remove).props(
+                        'flat round aria-label="Remove update group"').tooltip("Remove update group")
+
+    def refresh_table():
+        taken = {serial for group in pending.get(group_mode.value, []) for serial in group["serials"]}
+        switch_table.rows = [entry for entry in state["switches"] if entry["fabric"] == fabric.value
+                             and entry["serial"] not in taken and entry["family"] is not None]
+        switch_table.selected = []
+        switch_table.update()
+
+    def mode_changed():
+        refresh_table()
+        render_pending()
+        render_images()
+
+    def add_group():
+        try:
+            owner()
+            connected_profile()
+            mode = group_mode.value
+            serials = [row["serial"] for row in switch_table.selected]
+            if not fabric.value or not serials:
+                raise ValueError("Select a fabric and at least one switch")
+            known = known_switches()
+            if any(serial not in known or known[serial]["fabric"] != fabric.value for serial in serials):
+                raise ValueError("Selected switches must belong to the selected fabric; reconnect and try again")
+            if mode == "named":
+                name = (group_name.value or "").strip()
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", name):
+                    raise ValueError("Group names must be 1-48 letters, digits, underscores, or hyphens")
+                if any(group["name"] == name for group in pending["named"]):
+                    raise ValueError(f"Duplicate update group name: {name}")
+                shared_family(serials, "Update group")
+                pending["named"].append({"name": name, "fabric": fabric.value, "serials": serials})
+                group_name.set_value("")
+            else:
+                helpers = nd_helpers()
+                for serial in serials:
+                    switch = known[serial]
+                    generated = helpers["device_group_name"](helpers["Switch"](
+                        serial=serial, name=switch["name"], address=switch["address"], model=switch["model"],
+                        version=switch["version"], platform="", vpc_peer="", vpc_role="", fabric=switch["fabric"]))
+                    pending["per_switch"].append({"name": generated, "fabric": fabric.value, "serials": [serial]})
+            refresh_table()
+            render_pending()
+            render_images()
+        except ValueError as error:
+            notify_error(error)
+
+    def render_existing():
+        existing.clear()
+        existing_container.clear()
+        known = known_switches()
+        with existing_container:
+            if not state["groups"]:
+                ui.label("ND has no existing update groups for these fabrics.").classes("muted")
+            for group in state["groups"]:
+                grouped = {serial for other in state["groups"] if other["fabric"] == group["fabric"]
+                           for serial in other["members"]}
+                try:
+                    family = shared_family(group["members"], "Group")
+                    problem = ""
+                except ValueError as error:
+                    family, problem = None, str(error)
+                available = {entry["serial"]: f"{entry['name']} | {entry['model']} | {entry['version']}"
+                             for entry in state["switches"]
+                             if entry["fabric"] == group["fabric"] and entry["serial"] not in grouped
+                             and entry["family"] is not None and (family is None or entry["family"] == family)}
+                with ui.column().classes("w-full gap-2 section"):
+                    selected = ui.checkbox(f"{group['fabric']} / {group['name']}")
+                    members = [f"{known[serial]['name']} [{serial}]" if serial in known else serial
+                               for serial in group["members"]]
+                    ui.label("Current members: " + (", ".join(members) or "(empty)")
+                             + (f" | {FAMILY_LABELS[family]}" if family else "")).classes("muted")
+                    if problem:
+                        selected.disable()
+                        ui.label(problem + "; it cannot be used here.").classes("text-negative")
+                    additions = ui.select(available, label="Additional switches (optional)", multiple=True,
+                                          with_input=True).props("outlined dense use-chips").classes("w-full")
+                existing.append({**group, "selected": selected, "additions": additions})
+                selected.on_value_change(lambda _: render_images())
+                additions.on_value_change(lambda _: render_images())
+
+    async def connect():
+        if state["busy"]:
+            return
+        values = {}
+        state["busy"] = True
+        connect_button.disable()
+        try:
+            owner()
+            reset("Connecting and loading switches, images, and update groups...")
+            profile = current_profile()
+            values = saved_credentials("dashboard", profile["id"], "Nexus Dashboards")
+
+            def work():
+                service = InterfaceDescriptions("https://" + profile["address"], values["username"], values["password"],
+                                                bool(profile["verify_tls"]), values["domain"])
+                try:
+                    return service.staging_inventory()
+                finally:
+                    service.close()
+
+            inventory = await run.io_bound(work)
+            owner()
+            if not inventory["switches"]:
+                raise ValueError("ND returned no NX-OS switches")
+            if current_profile() != profile:
+                raise ValueError("Dashboard changed while connecting; connect again")
+            families = STORE.switch_platforms()
+            state.update(profile=profile, families=families, images=inventory["images"], groups=inventory["groups"],
+                         switches=[{**entry, "vpc": "vPC" if entry["is_vpc"] else "standalone",
+                                    "family": families.get(entry["model"].strip().upper()),
+                                    "platform": FAMILY_LABELS.get(families.get(entry["model"].strip().upper()), "Not set")}
+                                   for entry in inventory["switches"]])
+            fabric.set_options(sorted({entry["fabric"] for entry in state["switches"]}), value=None)
+            render_existing()
+            render_images()
+            unlisted = sorted({entry["model"] for entry in state["switches"] if entry["family"] is None})
+            status.text = (f"Connected to {profile['name']} | {len(state['switches'])} switches | "
+                           f"{len(state['images'])} images | {len(state['groups'])} existing update groups")
+            if unlisted:
+                status.text += (" | Not in the platform table, so these switches cannot be selected: "
+                                + ", ".join(unlisted) + ". Add them under Nexus Dashboards > Switch platforms, "
+                                "then connect again.")
+        except Exception as error:
+            notify_error(error, values)
+            reset("Connection did not complete")
+        finally:
+            values.clear()
+            state["busy"] = False
+            connect_button.enable()
+
+    def selection():
+        connected_profile()
+        mode = group_mode.value
+        if mode == "existing":
+            for group in existing:
+                if group["selected"].value:
+                    shared_family(group["members"] + list(group["additions"].value or []),
+                                  f"{group['fabric']} / {group['name']}")
+            result = nd_switch_selection("existing", groups=[
+                {"fabric": group["fabric"], "name": group["name"], "members": group["members"],
+                 "hosts": list(group["additions"].value or [])} for group in existing if group["selected"].value])
+        elif mode == "named":
+            result = nd_switch_selection("named", groups=[
+                {"name": group["name"], "hosts": group["serials"]} for group in pending["named"]])
+        else:
+            result = nd_switch_selection("per_switch", chosen_serials())
+        entries = []
+        for model, version in sorted(model_versions()):
+            choice = choices.get((model, version))
+            if choice is None:
+                raise ValueError(f"Choose an upgrade image, or Do not upgrade, for {model} running {version}")
+            entries.append({"model": model, "version": version, "image": "" if choice == ND_SKIP_IMAGE else choice})
+        result.update(nd_image_selections(entries))
+        result["platform_families"] = {model.strip().upper(): state["families"][model.strip().upper()]
+                                       for model, _ in model_versions()}
+        return result
+
+    nd_profile = dashboard_picker("Nexus Dashboard appliance")
+    connect_button = ui.button("Connect dashboard", icon="link", on_click=connect)
+    status = ui.label("Not connected").classes("muted")
+    group_mode = ui.toggle({"named": "Named update groups", "per_switch": "Per-switch groups",
+                            "existing": "Existing update groups"}, value="named")
+    with ui.column().classes("w-full gap-3").bind_visibility_from(
+            group_mode, "value", backward=lambda value: value != "existing"):
+        ui.label("Select a fabric and its switches. Named groups need a group name; per-switch groups are named "
+                 "from each switch. Add the group, then pick another fabric to add more.").classes("muted")
+        fabric = ui.select([], label="Fabric", clearable=True, with_input=True).props("outlined dense").classes("w-full")
+        group_name = ui.input("Update group name").props("outlined dense").classes("w-full").bind_visibility_from(
+            group_mode, "value", value="named")
+        group_name.tooltip("1-48 letters, digits, underscores, or hyphens. Members must share a fabric and target image; "
+                           "incompatible checks automatically split vPC/standalone and 9508/other groups.")
+        switch_table = ui.table(
+            columns=[{"name": key, "label": label, "field": key, "align": "left", "sortable": True}
+                     for key, label in (("name", "Switch"), ("address", "Management IP"), ("model", "Model"),
+                                        ("platform", "Platform"), ("version", "Running software"), ("vpc", "vPC"), ("serial", "Serial"))],
+            rows=[], row_key="serial", selection="multiple", pagination=15).classes("w-full")
+        ui.button("Add update group", icon="add", on_click=add_group).props("outline").bind_text_from(
+            group_mode, "value", backward=lambda value: "Add update group" if value == "named" else "Add switches")
+        pending_container = ui.column().classes("w-full gap-1")
+    with ui.column().classes("w-full gap-3").bind_visibility_from(group_mode, "value", value="existing"):
+        ui.label("Select existing ND update groups to reuse and optionally add switches. "
+                 "Current members cannot be removed. Incompatible additions are rejected.").classes("muted")
+        existing_container = ui.column().classes("w-full gap-3")
+    image_container = ui.column().classes("w-full gap-3 section")
+    fabric.on_value_change(refresh_table)
+    group_mode.on_value_change(mode_changed)
+    nd_profile.on_value_change(dashboard_changed)
+    return SimpleNamespace(profile=nd_profile, selection=selection)
 
 
 def nxos_panel(kind: str):
     job = None
-    group_fields = []
     with ui.column().classes("w-full gap-4"):
         if kind == "nd":
-            nd_profile = dashboard_picker("Nexus Dashboard appliance")
-            group_mode = ui.toggle({"named": "Named update groups", "per_switch": "Per-switch groups",
-                                    "existing": "Existing update groups"}, value="named")
-            existing_fields = []
-            loaded_profile = None
-            inventory_generation = 0
-            with ui.column().classes("w-full gap-3").bind_visibility_from(group_mode, "value", value="existing"):
-                ui.label("Load groups from ND, select groups to reuse, and optionally add switches. "
-                         "Current members cannot be removed. Incompatible additions are rejected.").classes("muted")
-                inventory_status = ui.label("No existing groups loaded").classes("muted")
-                existing_container = ui.column().classes("w-full gap-3")
-
-                def clear_existing():
-                    nonlocal loaded_profile, inventory_generation
-                    inventory_generation += 1
-                    loaded_profile = None
-                    existing_fields.clear()
-                    existing_container.clear()
-                    inventory_status.set_text("Dashboard changed; reload existing groups")
-
-                nd_profile.on_value_change(clear_existing)
-
-                async def load_existing():
-                    nonlocal loaded_profile
-                    values = {}
-                    generation = inventory_generation
-                    profile_id = nd_profile.value
-                    try:
-                        owner()
-                        profile = next((item for item in STORE.dashboards() if item["id"] == profile_id), None)
-                        if profile is None:
-                            raise ValueError("Select a Nexus Dashboard appliance")
-                        values = saved_credentials("dashboard", profile_id, "Nexus Dashboards")
-                        loaded_profile = None
-                        load_groups_button.disable()
-                        inventory_status.set_text("Loading ND groups and switch members...")
-
-                        def work():
-                            service = InterfaceDescriptions("https://" + profile["address"], values["username"],
-                                                            values["password"], bool(profile["verify_tls"]),
-                                                            values["domain"])
-                            try:
-                                return service.update_groups()
-                            finally:
-                                service.close()
-
-                        groups, inventory = await run.io_bound(work)
-                        owner()
-                        if generation != inventory_generation or profile_id != nd_profile.value:
-                            return
-                        existing_fields.clear()
-                        existing_container.clear()
-                        by_serial = {item["serial"]: item for item in inventory}
-                        with existing_container:
-                            for group in groups:
-                                with ui.column().classes("w-full gap-2"):
-                                    selected = ui.checkbox(f"{group['fabric']} / {group['name']}")
-                                    members = [f"{by_serial[serial]['name']} [{serial}]" if serial in by_serial
-                                               else serial for serial in group["members"]]
-                                    ui.label("Current members: " + (", ".join(members) or "(empty)")).classes("muted")
-                                    additions = ui.textarea(
-                                        "Additional switches", placeholder="Optional names, addresses, or serials"
-                                    ).props("outlined dense autogrow").classes("w-full")
-                                existing_fields.append({**group, "selected": selected, "hosts": additions})
-                        loaded_profile = profile_id
-                        inventory_status.set_text(f"Loaded {len(groups)} existing update groups")
-                    except (ValueError, RuntimeError, OSError, requests.RequestException) as exc:
-                        loaded_profile = None
-                        inventory_status.set_text(f"Load failed: {exc}")
-                        ui.notify(str(exc), type="negative")
-                    finally:
-                        values.clear()
-                        load_groups_button.enable()
-
-                load_groups_button = ui.button("Load existing update groups", icon="refresh", on_click=load_existing).props("outline")
-            with ui.column().classes("w-full gap-4").bind_visibility_from(group_mode, "value", value="named"):
-                group_container = ui.column().classes("w-full gap-4")
-
-                def add_group():
-                    with group_container:
-                        with ui.column().classes("w-full gap-2") as container:
-                            with ui.row().classes("w-full items-start no-wrap gap-2"):
-                                name = ui.input("Update group name").props("outlined dense").classes("flex-1").style("min-width:0")
-                                name.tooltip("1-48 letters, digits, underscores, or hyphens")
-                                remove = ui.button(icon="delete_outline").props('flat round aria-label="Remove update group"').tooltip("Remove update group")
-                            members = ui.textarea("Member switches", placeholder="leaf101, leaf102").props("outlined dense autogrow").classes("w-full")
-                            members.tooltip("Comma, space, or newline separated. Members must share a fabric and target image. "
-                                            "Incompatible checks automatically split vPC/standalone and 9508/other groups.")
-                    fields = {"name": name, "hosts": members, "container": container}
-                    group_fields.append(fields)
-
-                    def remove_group():
-                        group_fields.remove(fields)
-                        container.delete()
-
-                    remove.on_click(remove_group)
-
-                add_group()
-                ui.button("Add update group", icon="add", on_click=add_group).props("outline")
-            devices = ui.textarea("Switch names, addresses, or serials").props("outlined dense").classes("w-full").bind_visibility_from(group_mode, "value", value="per_switch")
-            default_rules = yaml.safe_dump({"upgrade_rules": [
-                {"models": list(rule.models), "source_version": rule.source_version,
-                 "target_version": rule.target_version}
-                for rule in nd_helpers()["DEFAULT_UPGRADE_RULES"]
-            ]}, sort_keys=False)
-            app.storage.user.setdefault("nd_upgrade_rules_yaml", default_rules)
-            rules_input = ui.textarea("Upgrade rules YAML").props("outlined autogrow").classes("w-full code-input")
-            rules_input.bind_value(app.storage.user, "nd_upgrade_rules_yaml")
-            ui.label("These rules replace all defaults. First match wins; N9K devices only. "
-                     "Quote versions and verify supported upgrade paths before staging.").classes("muted")
-            app.storage.user.setdefault("nd_image_mappings_yaml",
-                                        'image_mappings: {}\n'
-                                        '# Optional exact filename overrides, for example:\n'
-                                        '# image_mappings:\n'
-                                        '#   "9.3.16": nxos.9.3.16.bin\n'
-                                        '#   "10.3.10": nxos64-cs.10.3.10.M.bin\n'
-                                        '#   "10.6.4": nxos64-cs.10.6.4.M.bin\n')
-            images_input = ui.textarea("Image mappings YAML").props("outlined autogrow").classes("w-full code-input")
-            images_input.bind_value(app.storage.user, "nd_image_mappings_yaml")
-            ui.label("Map target versions to exact ND image filenames. Empty mapping uses automatic selection. "
-                     "Mapped images must match the release and be Present or Verified N9K NX-OS images.").classes("muted")
-            pre_report = ui.checkbox("Request pre-update report before staging", value=False)
-            parallel_groups = ui.number("Parallel update groups", value=10, min=1, max=10, precision=0).props("outlined dense")
-            ui.label("Concurrent API submission workflows only; ND completion is not monitored. "
-                     "Use 1 for sequential submission. Switch execution within each group remains serial.").classes("muted")
+            nd_selector = nd_staging_selector()
+            with ui.row().classes("w-full items-center gap-6"):
+                parallel_groups = ui.number("Parallel update groups", value=10, min=1, max=10, precision=0).props(
+                    "outlined dense").style("min-width:190px")
+                execution = ui.select({"parallel": "Parallel", "serial": "Serial"}, value="parallel",
+                                      label="Switch execution within each group").props("outlined dense").style("min-width:260px")
+                pre_report = ui.checkbox("Request pre-update report before staging", value=False)
+                apply = ui.switch("Apply staging changes", value=False)
+            ui.label("Parallel update groups: how many groups this app submits to ND at once (ND completion is not "
+                     "monitored; use 1 for sequential submission). Switch execution: whether ND upgrades the switches "
+                     "inside one group together (Parallel) or one after another (Serial). vPC peers must be in "
+                     "different groups for Parallel; the job stops if a group holds both peers.").classes("muted")
         else:
             config_input = ui.textarea("Bootflash YAML configuration", value=BOOTFLASH_EXAMPLE).props("outlined").classes("w-full code-input")
             direct = ui.switch("Connect directly to switches", value=True)
@@ -1232,7 +1410,8 @@ def nxos_panel(kind: str):
             workers = ui.number("Parallel switches", value=8, min=1, max=16, precision=0).props("outlined dense").classes("w-full").style("max-width:300px")
             credentials = CredentialFields(lambda: "bootflash", extra_passwords=(
                 ("scp_password", "SCP server password"),))
-        apply = ui.switch("Apply staging changes", value=False)
+        if kind != "nd":
+            apply = ui.switch("Apply staging changes", value=False)
         status = ui.label("Ready").classes("muted")
         log = ui.log(max_lines=2000).classes("job-log")
 
@@ -1245,21 +1424,12 @@ def nxos_panel(kind: str):
                 owner()
                 selection = None
                 if kind == "nd":
-                    if group_mode.value == "existing":
-                        if loaded_profile != nd_profile.value or loaded_profile is None:
-                            raise ValueError("Load existing groups for the selected Nexus Dashboard first")
-                        selected_groups = [{**group, "hosts": group["hosts"].value or ""}
-                                           for group in existing_fields if group["selected"].value]
-                    else:
-                        selected_groups = [{"name": group["name"].value or "", "hosts": group["hosts"].value or ""}
-                                           for group in group_fields]
-                    selection = nd_switch_selection(group_mode.value, devices.value or "", selected_groups)
+                    selection = nd_selector.selection()
                     concurrency = parallel_groups.value
                     if isinstance(concurrency, bool) or not isinstance(concurrency, (int, float)) or not 1 <= concurrency <= 10 or int(concurrency) != concurrency:
                         raise ValueError("Parallel update groups must be an integer from 1 to 10")
                     selection["parallel_groups"] = int(concurrency)
-                    selection.update(nd_upgrade_rules_yaml(rules_input.value or ""))
-                    selection.update(nd_image_mappings_yaml(images_input.value or ""))
+                    selection["execution"] = execution.value
                 if apply.value and not await confirm(
                     (f"Create/reuse groups from {len(selection['update_groups'])} named selection(s) and stage images? "
                      "Mixed check sets may create additional -vpc / -9508 groups."
@@ -1271,7 +1441,8 @@ def nxos_panel(kind: str):
                     return
                 owner()
                 if kind == "nd":
-                    profile = next((profile for profile in STORE.dashboards() if profile["id"] == nd_profile.value), None)
+                    profile = next((profile for profile in STORE.dashboards() if profile["id"] == nd_selector.profile.value),
+                                   None)
                     if profile is None:
                         raise ValueError("Select a Nexus Dashboard appliance")
                     values = saved_credentials("dashboard", profile["id"], "Nexus Dashboards")
@@ -1338,7 +1509,7 @@ def nxos_panel(kind: str):
             ui.button("Download log", icon="download", on_click=download).props("outline")
 
 
-def apic_management(apic_selector, on_change):
+def apic_management(apic_selector, on_change, additional_controls=()):
     def refresh():
         owner()
         rows = inventory_rows("apic")
@@ -1349,6 +1520,9 @@ def apic_management(apic_selector, on_change):
         selected = apic_selector.value if apic_selector.value in options else None
         apic_selector.set_options(options, value=selected)
         on_change()
+        for selector, callback in additional_controls:
+            selector.set_options(options, value=selector.value if selector.value in options else None)
+            callback()
 
     def edit(existing=None):
         owner()
@@ -1394,7 +1568,7 @@ def apic_management(apic_selector, on_change):
                 refresh()
 
     with ui.column().classes("w-full gap-4"):
-        with ui.expansion("Shared APIC credentials", icon="key").classes("w-full"):
+        with ui.expansion("Shared APIC credentials", icon="key").classes("w-full section-expansion"):
             InventoryCredentials("apic", on_save=refresh)
         with ui.row().classes("w-full items-center gap-3"):
             dns_domain = ui.input("DNS Domain", value=STORE.dns_domain()).props("outlined dense").classes("w-full").style("max-width:420px")
@@ -2289,22 +2463,260 @@ def aci_upgrade_panel():
     return selector, aci_panel(selector)
 
 
+def aci_puv_panel(apic_selector):
+    """Runs the bundled ACI Pre-Upgrade Validation Script on the selected APIC and shows its results."""
+    state = {"run": None, "directory": None, "result": None}
+    messages = queue.Queue()
+    cancel_event = threading.Event()
+
+    def drain():
+        while not messages.empty():
+            log.push(messages.get_nowait())
+
+    def selected_apic():
+        profile = next((entry for entry in STORE.apics() if entry["id"] == apic_selector.value), None)
+        if profile is None:
+            raise ValueError("Select an APIC")
+        return profile
+
+    def apic_changed():
+        target.set_options([], value=None)
+        status.text = "Ready"
+
+    async def load_versions():
+        values = {}
+        load_button.disable()
+        try:
+            owner()
+            profile = selected_apic()
+            values = saved_credentials("apic", profile["id"], "APICs")
+            status.text = "Reading APIC firmware repository..."
+
+            def work():
+                client = ApicClient(profile["address"], verify_tls=bool(profile["verify_tls"]))
+                client.login(aci_login_username(values["username"], values["domain"]), values["password"])
+                try:
+                    return aci_puv.target_versions(client)
+                finally:
+                    client.logout()
+
+            versions = await run.io_bound(work)
+            owner()
+            target.set_options(versions, value=versions[-1] if versions else None)
+            status.text = (f"{len(versions)} APIC image(s) in the firmware repository" if versions else
+                           "No APIC images found; upload the target APIC image or enter its version")
+        except Exception as error:
+            notify_error(error, values)
+            status.text = "Could not read the firmware repository"
+        finally:
+            values.clear()
+            load_button.enable()
+
+    async def start():
+        values = {}
+        try:
+            owner()
+            profile = selected_apic()
+            values = saved_credentials("apic", profile["id"], "APICs")
+            timeout = timeout_field.value
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or int(timeout) != timeout:
+                raise ValueError("Script timeout must be a whole number of seconds")
+            directory = output_directory() / "puv" / uuid4().hex
+            script_run = aci_puv.PuvRun(
+                urlsplit("https://" + profile["address"]).hostname or "", aci_login_username(values["username"], values["domain"]),
+                aci_puv.script_username(values["username"], values["domain"]), values["password"],
+                target.value or "", bool(api_only.value), int(timeout), directory)
+            if not await confirm(f"Copy the pre-upgrade script to {aci_puv.REMOTE_DIR} on {profile['name']} and run it "
+                                 f"against target {script_run.target}? The script only reads fabric state.", "Run APIC checks"):
+                return
+            owner()
+            cancel_event.clear()
+            run_button.disable()
+            cancel_button.enable()
+            log.clear()
+            summary.set_text("")
+            status.text = "Running pre-upgrade validation"
+            state.update(directory=directory, result=None)
+            result = await run.io_bound(script_run.run, messages.put, cancel_event)
+            owner()
+            state["result"] = result
+            drain()
+            if result["status"] == -15:
+                status.text = "Cancelled"
+            else:
+                status.text = (f"Completed (exit {result['status']})" if result["status"] == 0
+                               else f"Script exited with status {result['status']}") + f" | Job {directory.name}"
+            summary.set_text(" | ".join(f"{name}: {count}" for name, count in result["summary"].items())
+                             or "No summary was produced; review the log.")
+        except Exception as error:
+            notify_error(error, values)
+            drain()
+            status.text = "Job did not complete"
+        finally:
+            values.clear()
+            run_button.enable()
+            cancel_button.disable()
+
+    def cancel():
+        owner()
+        cancel_event.set()
+
+    def download(name):
+        try:
+            owner()
+            result = state["result"]
+            path = result and (result["console"] if name == "log" else result["bundle"])
+            if not path or not Path(path).is_file():
+                raise ValueError("Nothing to download yet" if name == "log" else "No result bundle was downloaded")
+            ui.download.content(Path(path).read_bytes(), filename=f"aci-puv-{Path(path).parent.name}-{Path(path).name}")
+        except ValueError as error:
+            notify_error(error)
+
+    with ui.column().classes("w-full gap-4"):
+        ui.label("ACI / APIC Checks").classes("section-title")
+        ui.label(f"Runs Cisco's ACI Pre-Upgrade Validation Script ({aci_puv.bundled_version()}) on the selected APIC. "
+                 "The script only works on an APIC, so this page copies it to the APIC, runs it over SSH with the "
+                 "APIC's saved credentials, streams the output, and downloads the result bundle. "
+                 f"Source: {aci_puv.UPSTREAM}").classes("muted")
+        with ui.row().classes("w-full items-center gap-3 no-wrap"):
+            target = ui.select([], label="Target APIC version", with_input=True, new_value_mode="add-unique",
+                               clearable=True).props("outlined dense").classes("flex-1")
+            target.tooltip("Select an image from the APIC firmware repository or type a version such as 6.1(3f)")
+            load_button = ui.button("Load versions from APIC", icon="download", on_click=load_versions).props("outline")
+        with ui.row().classes("w-full items-center gap-6"):
+            api_only = ui.switch("API checks only (skip checks that SSH to nodes)", value=False)
+            timeout_field = ui.number("Script timeout (seconds)", value=aci_puv.DEFAULT_TIMEOUT, min=60, max=7200,
+                                      precision=0).props("outlined dense")
+        ui.label("Without API-only, the script also logs in to the nodes with the same saved APIC credentials for "
+                 "its SSH-based checks.").classes("muted")
+        status = ui.label("Ready").classes("muted")
+        log = ui.log(max_lines=5000).classes("job-log")
+        summary = ui.label("").classes("section-title")
+        with ui.row():
+            run_button = ui.button("Run APIC checks", icon="play_arrow", on_click=start)
+            cancel_button = ui.button("Cancel", icon="stop", on_click=cancel).props("outline")
+            cancel_button.disable()
+            ui.button("Download log", icon="download", on_click=lambda: download("log")).props("outline")
+            ui.button("Download result bundle", icon="archive", on_click=lambda: download("bundle")).props("outline")
+        ui.timer(0.5, drain)
+    return apic_changed
+
+
+def aci_puv_upgrade_panel():
+    profiles = STORE.apics()
+    selector = ui.select({profile["id"]: f"{profile['name']} | {profile['address']}" for profile in profiles},
+                         label="APIC / Fabric", clearable=True).props("outlined").classes("w-full mb-5")
+    return selector, aci_puv_panel(selector)
+
+
 UPGRADE_CATALOG = {
-    "aci-checks": ("ACI Checks", aci_upgrade_panel),
+    "aci-puv": ("ACI / APIC Checks", aci_puv_upgrade_panel),
+    "aci-checks": ("ACI / Switch Validations", aci_upgrade_panel),
     "nxos-bootflash": ("NX-OS / Bootflash", lambda: nxos_panel("bootflash")),
-    "nxos-nd-staging": ("NX-OS / ND Staging", lambda: nxos_panel("nd")),
+    "nxos-nd-staging": ("NX-OS / Upgrade Staging", lambda: nxos_panel("nd")),
 }
 
 
 def upgrades_panel():
     entries = sorted(UPGRADE_CATALOG.items(), key=lambda entry: entry[1][0].casefold())
-    workflow = ui.select({key: entry[0] for key, entry in entries}, value="aci-checks",
+    workflow = ui.select({key: entry[0] for key, entry in entries}, value=entries[0][0],
                          label="Upgrade workflow").props("outlined").classes("w-full mb-5")
     controls = {}
     for key, (_, builder) in entries:
         with ui.column().classes("w-full").bind_visibility_from(workflow, "value", value=key):
             controls[key] = builder()
-    return controls["aci-checks"]
+    extras = [value for key, value in controls.items() if key != "aci-checks" and isinstance(value, tuple)]
+    return controls["aci-checks"], extras
+
+
+def switch_platform_panel():
+    """Shared table that says whether each switch model needs a Cloud Scale (cs) or Silicon One (s1) NX-OS image."""
+    def save(model, family):
+        try:
+            owner()
+            STORE.set_switch_platform(model, family)
+            ui.notify(f"{model}: {FAMILY_LABELS[family]}", type="positive")
+        except ValueError as error:
+            notify_error(error)
+
+    def remove(model):
+        try:
+            owner()
+            STORE.delete_switch_platform(model)
+            render()
+        except ValueError as error:
+            notify_error(error)
+
+    def render():
+        rows.clear()
+        with rows:
+            platforms = STORE.switch_platforms()
+            if not platforms:
+                ui.label("No models yet. Pull them from a Nexus Dashboard or add one manually.").classes("muted")
+            for model, family in platforms.items():
+                with ui.row().classes("w-full items-center no-wrap gap-3"):
+                    ui.label(model).classes("flex-1")
+                    ui.toggle(dict(FAMILY_LABELS), value=family,
+                              on_change=lambda event, model=model: save(model, event.value))
+                    ui.button(icon="delete_outline", on_click=lambda model=model: remove(model)).props(
+                        'flat round aria-label="Remove model"').tooltip("Remove model")
+
+    async def pull():
+        values = {}
+        pull_button.disable()
+        try:
+            owner()
+            profile = next((entry for entry in STORE.dashboards() if entry["id"] == source.value), None)
+            if profile is None:
+                raise ValueError("Select a Nexus Dashboard appliance")
+            values = saved_credentials("dashboard", profile["id"], "Nexus Dashboards")
+            status.text = "Reading switch models from ND inventory..."
+
+            def work():
+                service = InterfaceDescriptions("https://" + profile["address"], values["username"], values["password"],
+                                                bool(profile["verify_tls"]), values["domain"])
+                try:
+                    return service.models()
+                finally:
+                    service.close()
+
+            models = await run.io_bound(work)
+            owner()
+            added = STORE.add_switch_platforms([entry["model"] for entry in models])
+            render()
+            status.text = (f"{len(models)} models in inventory; {len(added)} new "
+                           + (f"(set to Cloud Scale, review: {', '.join(added)})" if added else "")
+                           ).strip()
+        except Exception as error:
+            notify_error(error, values)
+            status.text = "Could not read the inventory"
+        finally:
+            values.clear()
+            pull_button.enable()
+
+    def add():
+        try:
+            owner()
+            model = STORE.set_switch_platform(new_model.value or "", new_family.value)
+            new_model.set_value("")
+            render()
+            ui.notify(f"{model}: {FAMILY_LABELS[new_family.value]}", type="positive")
+        except ValueError as error:
+            notify_error(error)
+
+    with ui.expansion("Switch platforms (Cloud Scale / Silicon One)", icon="memory").classes("w-full section-expansion"):
+        ui.label("ND does not report whether a switch uses the Cloud Scale (nxos64-cs) or the Silicon One (nxos64-s1) "
+                 "NX-OS image. Set it per model here; NX-OS / Upgrade Staging keeps the two families in separate update "
+                 "groups and only offers matching images. New models default to Cloud Scale, so review them.").classes("muted")
+        source = dashboard_picker("Nexus Dashboard to read models from")
+        pull_button = ui.button("Pull models from inventory", icon="download", on_click=pull).props("outline")
+        status = ui.label("").classes("muted")
+        with ui.row().classes("w-full items-center no-wrap gap-3"):
+            new_model = ui.input("Add a model", placeholder="N9K-C9364E-SG2-O").props("outlined dense").classes("flex-1")
+            new_family = ui.toggle(dict(FAMILY_LABELS), value="cloud-scale")
+            ui.button("Add model", icon="add", on_click=add).props("outline")
+        rows = ui.column().classes("w-full gap-1")
+        render()
 
 
 def dashboard_management(dashboard_selector, on_change, additional_controls=()):
@@ -2366,7 +2778,7 @@ def dashboard_management(dashboard_selector, on_change, additional_controls=()):
                 refresh()
 
     with ui.column().classes("w-full gap-4"):
-        with ui.expansion("Shared Nexus Dashboard credentials", icon="key").classes("w-full"):
+        with ui.expansion("Shared Nexus Dashboard credentials", icon="key").classes("w-full section-expansion"):
             InventoryCredentials("dashboard", on_save=refresh)
         with ui.row().classes("w-full items-center"):
             ui.label("Nexus Dashboard inventory").classes("section-title")
@@ -2379,6 +2791,61 @@ def dashboard_management(dashboard_selector, on_change, additional_controls=()):
                                  for key, label in (("name", "Dashboard"), ("address", "Address"),
                                                     ("login_domain", "Login domain"), ("verify_tls", "Verify TLS"))],
                          rows=inventory_rows("dashboard"), row_key="id", selection="single", pagination=15).classes("w-full")
+        switch_platform_panel()
+
+
+DOCS_DIR = Path(os.environ.get("DC_DOCS_DIR", Path(__file__).resolve().parent / "docs" / "ui"))
+DOCUMENTS = (
+    ("index", "Start Here"),
+    ("apics", "APICs"),
+    ("nexus-dashboards", "Nexus Dashboards"),
+    ("operations-interface-descriptions", "Operations: Interface Descriptions"),
+    ("operations-push-telemetry", "Operations: Push Telemetry"),
+    ("upgrades-apic-checks", "Upgrades: ACI / APIC Checks"),
+    ("upgrades-switch-validations", "Upgrades: ACI / Switch Validations"),
+    ("upgrades-bootflash", "Upgrades: NX-OS / Bootflash"),
+    ("upgrades-staging", "Upgrades: NX-OS / Upgrade Staging"),
+    ("administration", "Accounts and administration"),
+)
+DOCUMENT_LINK_SCRIPT = """<script>
+document.addEventListener('click', function (event) {
+  const link = event.target.closest('a[href^="#doc/"]');
+  if (link) { event.preventDefault(); emitEvent('doc_nav', link.getAttribute('href').slice(5)); }
+});
+</script>"""
+
+
+def document_text(slug: str) -> str:
+    if slug not in {entry[0] for entry in DOCUMENTS}:
+        raise ValueError("Unknown document")
+    try:
+        return (DOCS_DIR / f"{slug}.md").read_text(encoding="utf-8")
+    except OSError:
+        return f"This document is not installed on the server ({slug}.md)."
+
+
+def documentation_panel():
+    """The primary document and the per-tab guides. Links written as #doc/<name> navigate within the panel."""
+    buttons = {}
+
+    def show(slug):
+        if slug not in {entry[0] for entry in DOCUMENTS}:
+            return
+        content.set_content(document_text(slug))
+        for name, button in buttons.items():
+            button.props("color=primary" if name == slug else "color=grey-8")
+        ui.run_javascript("window.scrollTo(0, 0)")
+
+    ui.add_body_html(DOCUMENT_LINK_SCRIPT)
+    ui.on("doc_nav", lambda event: show(event.args if isinstance(event.args, str) else ""))
+    with ui.row().classes("w-full no-wrap items-start gap-8"):
+        with ui.column().classes("gap-1").style("width:280px;min-width:220px"):
+            ui.label("Documentation").classes("section-title")
+            for slug, title in DOCUMENTS:
+                buttons[slug] = ui.button(title, on_click=lambda slug=slug: show(slug)).props(
+                    "flat no-caps align=left").classes("w-full")
+        content = ui.markdown(document_text("index")).classes("flex-1 doc-content").style("min-width:0;max-width:960px")
+    show("index")
 
 
 @ui.page("/")
@@ -2413,17 +2880,20 @@ def workspace():
         ui.label("Data Center Operations").classes("heading")
         with ui.tabs().classes("workspace-tabs").props("align=left outside-arrows mobile-arrows") as tabs:
             apics = ui.tab("APICs", icon="dns")
+            documentation = ui.tab("Documentation", icon="menu_book")
             dashboards = ui.tab("Nexus Dashboards", icon="dns")
             operations = ui.tab("Operations", icon="edit_note")
             upgrades = ui.tab("Upgrades", icon="system_update_alt")
-        with ui.tab_panels(tabs, value=upgrades).classes("w-full"):
+        with ui.tab_panels(tabs, value=documentation).classes("w-full"):
+            with ui.tab_panel(documentation):
+                documentation_panel()
             with ui.tab_panel(upgrades):
-                apic_selector, on_apic_change = upgrades_panel()
+                (apic_selector, on_apic_change), apic_extras = upgrades_panel()
             with ui.tab_panel(operations):
                 operation_controls = operations_panel()
                 dashboard_selector, on_dashboard_change = operation_controls["nd-interface-descriptions"]
             with ui.tab_panel(apics):
-                apic_management(apic_selector, on_apic_change)
+                apic_management(apic_selector, on_apic_change, apic_extras)
             with ui.tab_panel(dashboards):
                 dashboard_management(dashboard_selector, on_dashboard_change,
                                      [value for key, value in operation_controls.items() if key != "nd-interface-descriptions"])
