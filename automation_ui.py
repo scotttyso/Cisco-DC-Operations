@@ -13,8 +13,10 @@ import queue
 import requests
 import sqlite3
 import threading
+import io
 import re
 import time
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,7 +36,9 @@ from nicegui import app, run, ui
 from aci_checks import (ATTENTION_STATES, capture_snapshot, delete_old_snapshots, filter_results, load_snapshots,
                         save_snapshot, snapshot_results, ssh_diagnostic_report, summarize_results)
 import aci_puv
-from aci_ifstatus_common import (DIAGNOSTIC_COMMANDS, ROLE_COMMANDS, ApicClient, CaptureCancelled,
+import inventory
+import terminal
+from aci_ifstatus_common import (DIAGNOSTIC_COMMANDS, ROLE_COMMANDS, ApicClient, CaptureCancelled, discover_active_nodes,
                                aci_login_username, aci_ssh_username, check_capture_cancelled, is_default_domain, command_label, validate_role_commands)
 from oidc_auth import OIDCLoginError, create_oidc_client, role_from_claims
 from nxos_jobs import NXJob, nd_image_selections, nd_switch_selection
@@ -538,7 +542,7 @@ class InventoryCredentials:
 def saved_credentials(kind: str, profile_id: str, tab: str) -> dict:
     values = STORE.effective_credentials(owner(), kind, profile_id)
     if not values.get("username") or not values.get("password"):
-        raise ValueError(f"Save your username and password in the {tab} tab first")
+        raise ValueError("Save your username and password under Inventory > Credentials first")
     return {key: values[key] for key in ("username", "password", "domain")}
 
 
@@ -573,7 +577,7 @@ def ssh_jump(profile_id: str) -> dict:
         raise ValueError("Select a Nexus Dashboard SSH jump appliance")
     values = STORE.effective_credentials(owner(), "dashboard", profile_id)
     if not values.get("rescue_password"):
-        raise ValueError("Save your rescue-user password in the Nexus Dashboards tab first")
+        raise ValueError("Save your rescue-user password under Inventory > Credentials first")
     return {"host": urlsplit("https://" + profile["address"]).hostname, "password": values["rescue_password"]}
 
 
@@ -890,7 +894,7 @@ def aci_panel(apic_selector):
                 owner()
                 profile = selected_apic()
                 if not profile:
-                    raise ValueError("Select an APIC; add entries on the APICs tab")
+                    raise ValueError("Select an APIC; add entries under Inventory > APICs")
                 before = snapshots.get(baseline.value) if phase.value == "post" else None
                 if phase.value == "post" and not before:
                     raise ValueError("Select a PRE baseline for this APIC")
@@ -1588,8 +1592,6 @@ def apic_management(apic_selector, on_change, additional_controls=()):
                 refresh()
 
     with ui.column().classes("w-full gap-4"):
-        with ui.expansion("Shared APIC credentials", icon="key").classes("w-full section-expansion"):
-            InventoryCredentials("apic", on_save=refresh)
         with ui.row().classes("w-full items-center gap-3"):
             dns_domain = ui.input("DNS Domain", value=STORE.dns_domain()).props("outlined dense").classes("w-full").style("max-width:420px")
             dns_domain.tooltip("Shared by all APICs; used for short switch names without OOB addresses. Blank uses the server's DNS search domains.")
@@ -1619,6 +1621,7 @@ def apic_management(apic_selector, on_change, additional_controls=()):
                                  for name, label in (("name", "Fabric / APIC"), ("address", "Address"),
                                                     ("login_domain", "Login domain"), ("verify_tls", "Verify TLS"))],
                          rows=inventory_rows("apic"), row_key="id", selection="single", pagination=15).classes("w-full")
+    return refresh
 
 
 def interface_description_panel():
@@ -2798,8 +2801,6 @@ def dashboard_management(dashboard_selector, on_change, additional_controls=()):
                 refresh()
 
     with ui.column().classes("w-full gap-4"):
-        with ui.expansion("Shared Nexus Dashboard credentials", icon="key").classes("w-full section-expansion"):
-            InventoryCredentials("dashboard", on_save=refresh)
         with ui.row().classes("w-full items-center"):
             ui.label("Nexus Dashboard inventory").classes("section-title")
             ui.space()
@@ -2812,13 +2813,19 @@ def dashboard_management(dashboard_selector, on_change, additional_controls=()):
                                                     ("login_domain", "Login domain"), ("verify_tls", "Verify TLS"))],
                          rows=inventory_rows("dashboard"), row_key="id", selection="single", pagination=15).classes("w-full")
         switch_platform_panel()
+    return refresh
 
 
 DOCS_DIR = Path(os.environ.get("DC_DOCS_DIR", Path(__file__).resolve().parent / "docs" / "ui"))
 DOCUMENTS = (
     ("index", "Start Here"),
-    ("apics", "APICs"),
-    ("nexus-dashboards", "Nexus Dashboards"),
+    ("apics", "Inventory: APICs"),
+    ("nexus-dashboards", "Inventory: Nexus Dashboards"),
+    ("inventory-credentials", "Inventory: Credentials"),
+    ("inventory-switches", "Inventory: Switches"),
+    ("inventory-firewalls", "Inventory: Firewalls"),
+    ("inventory-console-servers", "Inventory: Console Servers"),
+    ("terminal", "Terminal"),
     ("operations-interface-descriptions", "Operations: Interface Descriptions"),
     ("operations-push-telemetry", "Operations: Push Telemetry"),
     ("upgrades-apic-checks", "Upgrades: ACI / APIC Checks"),
@@ -2868,6 +2875,1042 @@ def documentation_panel():
     show("index")
 
 
+INVENTORY_COLUMNS = {
+    "switch": (("name", "Name"), ("address", "IP Address"), ("vendor", "Vendor"), ("model", "Model"),
+               ("serial", "Serial Number"), ("os", "OS"), ("fabric", "Fabric"), ("source", "Source"),
+               ("credential_label", "Credentials")),
+    "firewall": (("name", "Name"), ("address", "IP Address"), ("vendor", "Vendor"), ("model", "Model"),
+                 ("serial", "Serial Number"), ("os", "OS"), ("credential_label", "Credentials")),
+    "console_server": (("name", "Name"), ("address", "IP Address"), ("type", "Type"), ("vendor", "Vendor"),
+                       ("model", "Model"), ("serial", "Serial Number"), ("protocol_label", "Protocol"),
+                       ("ssh_port", "SSH Port"), ("connections", "Console connections"), ("credential_label", "Credentials")),
+}
+FIREWALL_OS_HINTS = ["ASA", "FTD", "PAN-OS", "FortiOS", "Junos", "Other"]
+INVENTORY_BLURBS = {
+    "switch": "Switches you can open in Terminal. Pull them from an APIC or Nexus Dashboard, add them one at a time, "
+              "or upload a spreadsheet. The OS decides how the login works: ACI switches use the APIC account "
+              "(apic#<domain>\\<user> for a non-default login domain), the others use the switch credentials.",
+    "firewall": "Firewalls you can open in Terminal. There is no controller integration yet, so add them one at a "
+                "time or upload a spreadsheet.",
+    "console_server": "OpenGear console servers and Cisco terminal servers (routers with async NIM modules). Select a "
+                      "console server to manage the devices cabled to its ports.",
+}
+
+
+def credential_choices() -> dict:
+    """Credential set names for the signed-in user, with the category default first."""
+    names = sorted((values["name"] for values in STORE.credential_sets(owner()).values()), key=str.casefold)
+    return {"": "(category default)", **{name: name for name in names}}
+
+
+def device_table_rows(kind: str) -> list[dict]:
+    counts = {}
+    if kind == "console_server":
+        for connection in STORE.connections():
+            counts[connection["console_id"]] = counts.get(connection["console_id"], 0) + 1
+    return [{**device, **device["extra"], "protocol_label": device["extra"].get("protocol", "ssh").upper(),
+             "connections": counts.get(device["id"], 0),
+             "credential_label": device["credential"] or "(default)"} for device in STORE.devices(kind)]
+
+
+def upload_dialog(kind: str, title: str, importer, on_done):
+    """Spreadsheet upload for an inventory: template downloads, then a CSV/Excel file is validated and imported."""
+    with ui.dialog() as dialog, ui.card().classes("dialog").style("width: min(720px, 94vw); max-width: 720px"):
+        ui.label(title).classes("section-title")
+        ui.label("Upload a .csv or .xlsx file whose first row holds the column headers. Download a template for the "
+                 "columns. Existing entries are updated; nothing is removed.").classes("muted")
+        with ui.row().classes("gap-3"):
+            ui.button("CSV template", icon="download", on_click=lambda: ui.download.content(
+                inventory.template_csv(kind), filename=f"{kind}-template.csv")).props("outline")
+            ui.button("Excel template", icon="download", on_click=lambda: ui.download.content(
+                inventory.template_xlsx(kind), filename=f"{kind}-template.xlsx")).props("outline")
+        result = ui.column().classes("w-full gap-1")
+
+        async def handle(event):
+            result.clear()
+            try:
+                owner()
+                outcome = importer(event.file.name, await event.file.read())
+                on_done()
+                with result:
+                    ui.label(f"{outcome['added']} added, {outcome['updated']} updated, "
+                             f"{len(outcome['errors'])} rejected").classes("section-title")
+                    for error in outcome["errors"][:30]:
+                        ui.label(error).classes("text-negative text-sm")
+                    if len(outcome["errors"]) > 30:
+                        ui.label(f"...and {len(outcome['errors']) - 30} more").classes("muted")
+            except ValueError as error:
+                with result:
+                    ui.label(str(error)).classes("text-negative")
+
+        ui.upload(label="Choose a CSV or Excel file", auto_upload=True, max_file_size=inventory.MAX_UPLOAD_BYTES,
+                  on_upload=handle).props("accept=.csv,.xlsx flat bordered").classes("w-full")
+        with ui.row().classes("w-full justify-end"):
+            ui.button("Close", on_click=dialog.close).props("flat")
+    dialog.open()
+
+
+def device_dialog(kind: str, existing: dict | None, on_saved):
+    owner()
+    existing = existing or {}
+    singular = inventory.KIND_SINGULAR[kind]
+    with ui.dialog() as dialog, ui.card().classes("dialog").style("width: min(760px, 94vw); max-width: 760px"):
+        ui.label(("Edit " if existing else "Add ") + singular).classes("section-title")
+        fields = {}
+        with ui.element("div").classes("form-grid"):
+            def text(key, label, **props):
+                fields[key] = ui.input(label, value=str(existing.get(key, "") or "")).props("outlined dense").classes("w-full")
+                return fields[key]
+
+            text("name", "Name")
+            text("address", "IP Address")
+            if kind == "console_server":
+                fields["type"] = ui.select(list(inventory.CONSOLE_TYPES), label="Type",
+                                           value=existing.get("type") or inventory.CONSOLE_TYPES[0]
+                                           ).props("outlined dense").classes("w-full")
+            text("vendor", "Vendor")
+            text("model", "Model")
+            text("serial", "Serial Number")
+            if kind == "switch":
+                fields["os"] = ui.select(list(inventory.SWITCH_OS), label="OS", value=existing.get("os") or "NX-OS"
+                                         ).props("outlined dense").classes("w-full")
+                text("fabric", "Fabric")
+            elif kind == "firewall":
+                fields["os"] = ui.select(FIREWALL_OS_HINTS, label="OS", value=existing.get("os") or None,
+                                         with_input=True, new_value_mode="add-unique", clearable=True
+                                         ).props("outlined dense").classes("w-full")
+            else:
+                fields["protocol"] = ui.select({"ssh": "SSH", "telnet": "Telnet (not encrypted)"}, label="Protocol",
+                                               value=existing.get("protocol") or "ssh"
+                                               ).props("outlined dense").classes("w-full")
+                fields["protocol"].tooltip("Use Telnet only when the terminal server's SSH does not work. Logins are sent "
+                                           "in clear text.")
+                fields["ssh_port"] = ui.number("SSH Port", value=existing.get("ssh_port", 22), min=1, max=65535,
+                                               precision=0).props("outlined dense").classes("w-full")
+                fields["telnet_port"] = ui.number("Telnet Port", value=existing.get("telnet_port", 23), min=1,
+                                                  max=65535, precision=0).props("outlined dense").classes("w-full")
+                fields["line_login"] = ui.checkbox("Terminal server asks for a login when a line is opened (Telnet)",
+                                                   value=bool(existing.get("line_login")))
+                fields["line_login"].tooltip("Double authentication: the Console servers login is entered at the "
+                                             "terminal server, then the device's own login on the console.")
+                text("clear_command", "Clear command")
+                fields["clear_command"].tooltip("Run on the terminal server to free a stuck console port. {line} is "
+                                                "the port number. Cisco default: clear line {line}.")
+                fields["clear_command"].value = existing.get("clear_command", inventory.DEFAULT_CLEAR_COMMAND[
+                    existing.get("type") or inventory.CONSOLE_TYPES[0]])
+            choices = credential_choices()
+            fields["credential"] = ui.select(choices, label="Credentials", value=existing.get("credential") or ""
+                                             ).props("outlined dense").classes("w-full")
+            fields["fallback"] = ui.select({**choices, "": "(category fallback, if any)"}, label="Fallback credentials",
+                                           value=existing.get("fallback") or "").props("outlined dense").classes("w-full")
+            fields["fallback"].tooltip("Tried if the first login is rejected, for example a local account when TACACS "
+                                       "is unavailable.")
+        fields["notes"] = ui.textarea("Notes", value=existing.get("notes", "")).props("outlined dense autogrow").classes("w-full")
+        if kind == "switch" and existing.get("source", "Manual") != "Manual":
+            ui.label(f"Imported from {existing['source']}; a later pull updates the address, model and OS.").classes("muted")
+
+        def save():
+            try:
+                owner()
+                values = {key: (field.value if field.value is not None else "") for key, field in fields.items()}
+                STORE.save_device(kind, values, existing.get("id"))
+                dialog.close()
+                on_saved()
+            except ValueError as error:
+                notify_error(error)
+
+        with ui.row().classes("w-full justify-end"):
+            ui.button("Cancel", on_click=dialog.close).props("flat")
+            ui.button(f"Save {singular}", icon="save", on_click=save)
+    dialog.open()
+
+
+def connections_panel(console_table, on_changed):
+    """Devices cabled to the selected console server's ports."""
+    state = {"server": None}
+
+    def selected_server():
+        return console_table.selected[0] if len(console_table.selected) == 1 else None
+
+    def render():
+        server = selected_server()
+        state["server"] = server
+        details.set_visibility(server is not None)
+        hint.set_visibility(server is None)
+        if server is None:
+            return
+        heading.set_text(f"Console connections on {server['name']}")
+        connection_table.rows = STORE.connections(server["id"])
+        connection_table.selected = []
+        connection_table.update()
+
+    def dialog_for(existing=None):
+        server = state["server"]
+        if server is None:
+            return
+        owner()
+        existing = existing or {}
+        with ui.dialog() as dialog, ui.card().classes("dialog"):
+            ui.label(("Edit" if existing else "Add") + f" console connection on {server['name']}").classes("section-title")
+            by_port = (server.get("extra") or {}).get("type") == "Cisco terminal server" or (
+                (server.get("extra") or {}).get("protocol") == "telnet")
+            cisco = by_port
+            port = ui.input("TCP port" if by_port else "Port", value=existing.get("port", "")).props(
+                "outlined dense").classes("w-full")
+            port.tooltip("The TCP port that reaches this line: the SSH rotary port (for example 3003) or, over Telnet, "
+                         "the line's Telnet port (for example 2001)." if by_port else "The port label, for example port01.")
+            line = None
+            if cisco:
+                line = ui.input("Line (used to clear the line)", value=existing.get("line", "")).props(
+                    "outlined dense").classes("w-full")
+                line.tooltip("The line number, for example 0/0/0 or 4. Needed only for Clear line.")
+            kind = ui.toggle({"switch": "Switch", "firewall": "Firewall", "other": "Other"},
+                             value=existing.get("item_kind", "switch"))
+            item_box = ui.column().classes("w-full")
+            holder = {}
+
+            def draw():
+                item_box.clear()
+                with item_box:
+                    if kind.value == "other":
+                        holder["item"] = ui.input("Item", value=existing.get("item_name", "")).props("outlined dense").classes("w-full")
+                    else:
+                        names = sorted((device["name"] for device in STORE.devices(kind.value)), key=str.casefold)
+                        current = existing.get("item_name") if existing.get("item_kind") == kind.value else None
+                        holder["item"] = ui.select(names, label=f"{kind.value.capitalize()} from inventory", value=current,
+                                                   with_input=True).props("outlined dense").classes("w-full")
+
+            kind.on_value_change(draw)
+            draw()
+            notes = ui.input("Notes", value=existing.get("notes", "")).props("outlined dense").classes("w-full")
+
+            def save():
+                try:
+                    owner()
+                    STORE.save_connection(server["id"], {"port": port.value or "", "line": line.value if line else "", "item_kind": kind.value,
+                                                         "item": holder["item"].value or "", "notes": notes.value or ""},
+                                          existing.get("id"))
+                    dialog.close()
+                    render()
+                    on_changed()
+                except ValueError as error:
+                    notify_error(error)
+
+            with ui.row().classes("w-full justify-end"):
+                ui.button("Cancel", on_click=dialog.close).props("flat")
+                ui.button("Save connection", icon="save", on_click=save)
+        dialog.open()
+
+    async def delete():
+        owner()
+        if connection_table.selected and await confirm(f"Remove {len(connection_table.selected)} console connection(s)?", "Remove"):
+            owner()
+            STORE.delete_connections([row["id"] for row in connection_table.selected])
+            render()
+            on_changed()
+
+    def upload():
+        upload_dialog("connection", "Upload console connections",
+                      lambda name, data: STORE.import_connections(inventory.parse_table(name, data)),
+                      lambda: (render(), on_changed()))
+
+    with ui.column().classes("w-full gap-3 section"):
+        hint = ui.label("Select one console server above to manage its console connections.").classes("muted")
+        with ui.column().classes("w-full gap-3") as details:
+            with ui.row().classes("w-full items-center"):
+                heading = ui.label("Console connections").classes("section-title")
+                ui.space()
+                ui.button("Add connection", icon="add", on_click=lambda: dialog_for()).props("outline")
+                ui.button(icon="edit", on_click=lambda: dialog_for(connection_table.selected[0])
+                          if len(connection_table.selected) == 1 else None).props(
+                    'flat round aria-label="Edit selected connection"').tooltip("Edit selected connection")
+                ui.button(icon="upload_file", on_click=upload).props('flat round aria-label="Upload connections"').tooltip(
+                    "Upload connections from a spreadsheet")
+                ui.button(icon="delete", on_click=delete).props(
+                    'flat round color=negative aria-label="Remove selected connections"').tooltip("Remove selected connections")
+            connection_table = ui.table(
+                columns=[{"name": key, "label": label, "field": key, "align": "left"}
+                         for key, label in (("port", "Port"), ("line", "Line"), ("item_kind", "Item type"),
+                                            ("item_name", "Item"), ("notes", "Notes"))],
+                rows=[], row_key="id", selection="multiple", pagination=15).classes("w-full")
+    console_table.on_select(lambda: render())
+    render()
+    return render
+
+
+def device_inventory_panel(kind: str):
+    """Inventory page for switches, firewalls or console servers."""
+    label = inventory.KIND_LABELS[kind]
+    connections_render = None
+
+    def refresh():
+        owner()
+        table.rows = device_table_rows(kind)
+        table.selected = []
+        table.update()
+        if connections_render:
+            connections_render()
+
+    def selected():
+        return list(table.selected)
+
+    async def delete():
+        owner()
+        chosen = selected()
+        if chosen and await confirm(f"Remove {len(chosen)} {label.lower()}"
+                                    + (" and their console connections?" if kind == "console_server" else "?"), "Remove"):
+            owner()
+            STORE.delete_devices([row["id"] for row in chosen])
+            refresh()
+
+    def upload():
+        def importer(name, data):
+            valid, errors = inventory.validate_rows(kind, inventory.parse_table(name, data))
+            outcome = STORE.import_devices(kind, valid, "Upload")
+            outcome["errors"] = errors + outcome["errors"]
+            return outcome
+
+        upload_dialog(kind, f"Upload {label.lower()}", importer, refresh)
+
+    async def pull():
+        value = source.value
+        if not value:
+            notify_error(ValueError("Select an APIC or Nexus Dashboard to pull from"))
+            return
+        kind_name, _, profile_id = value.partition(":")
+        values = {}
+        pull_button.disable()
+        try:
+            owner()
+            status.text = "Reading the inventory..."
+            if kind_name == "apic":
+                profile = next(entry for entry in STORE.apics() if entry["id"] == profile_id)
+                values = saved_credentials("apic", profile_id, "Inventory > Credentials")
+
+                def work():
+                    client = ApicClient(profile["address"], verify_tls=bool(profile["verify_tls"]))
+                    client.login(aci_login_username(values["username"], values["domain"]), values["password"])
+                    try:
+                        return inventory.apic_switch_rows(profile, discover_active_nodes(client))
+                    finally:
+                        client.logout()
+            else:
+                profile = next(entry for entry in STORE.dashboards() if entry["id"] == profile_id)
+                values = saved_credentials("dashboard", profile_id, "Inventory > Credentials")
+
+                def work():
+                    service = InterfaceDescriptions("https://" + profile["address"], values["username"], values["password"],
+                                                    bool(profile["verify_tls"]), values["domain"])
+                    try:
+                        return inventory.dashboard_switch_rows(profile, service.raw_switch_inventory())
+                    finally:
+                        service.close()
+
+            rows = await run.io_bound(work)
+            owner()
+            outcome = STORE.import_devices("switch", rows)
+            refresh()
+            status.text = (f"{profile['name']}: {len(rows)} switches read, {outcome['added']} added, "
+                           f"{outcome['updated']} updated" + (f", {len(outcome['errors'])} rejected" if outcome["errors"] else ""))
+            for error in outcome["errors"][:5]:
+                ui.notify(error, type="warning")
+        except Exception as error:
+            notify_error(error, values)
+            status.text = "Could not read the inventory"
+        finally:
+            values.clear()
+            pull_button.enable()
+
+    with ui.column().classes("w-full gap-4"):
+        ui.label(label).classes("section-title")
+        ui.label(INVENTORY_BLURBS[kind]).classes("muted")
+        with ui.row().classes("w-full items-center gap-2"):
+            ui.button(f"Add {inventory.KIND_SINGULAR[kind]}", icon="add", on_click=lambda: device_dialog(kind, None, refresh))
+            ui.button(icon="edit", on_click=lambda: device_dialog(kind, selected()[0], refresh)
+                      if len(selected()) == 1 else ui.notify("Select one row to edit", type="warning")).props(
+                'flat round aria-label="Edit selected"').tooltip("Edit selected")
+            ui.button("Upload spreadsheet", icon="upload_file", on_click=upload).props("outline")
+            ui.button(icon="delete", on_click=delete).props('flat round color=negative aria-label="Remove selected"').tooltip("Remove selected")
+        if kind == "switch":
+            with ui.row().classes("w-full items-center gap-3 no-wrap"):
+                source = ui.select({}, label="Pull from APIC or Nexus Dashboard", clearable=True
+                                   ).props("outlined dense").classes("flex-1")
+
+                def source_options():
+                    return {**{f"apic:{entry['id']}": f"APIC | {entry['name']} | {entry['address']}" for entry in STORE.apics()},
+                            **{f"dashboard:{entry['id']}": f"Nexus Dashboard | {entry['name']} | {entry['address']}"
+                               for entry in STORE.dashboards()}}
+
+                def refresh_sources():
+                    options = source_options()
+                    source.set_options(options, value=source.value if source.value in options else None)
+
+                source.on("focus", refresh_sources)
+                refresh_sources()
+                pull_button = ui.button("Pull inventory", icon="cloud_download", on_click=pull).props("outline")
+            status = ui.label("Imported switches keep your credential choice and notes when pulled again.").classes("muted")
+        table = ui.table(columns=[{"name": key, "label": text, "field": key, "align": "left", "sortable": True}
+                                  for key, text in INVENTORY_COLUMNS[kind]],
+                         rows=device_table_rows(kind), row_key="id", selection="multiple", pagination=15).classes("w-full")
+        if kind == "console_server":
+            connections_render = connections_panel(table, lambda: (setattr(table, "rows", device_table_rows(kind)), table.update()))
+    return refresh
+
+
+def credential_category_panel(category: str):
+    """Default username/password for a device category."""
+    existing = STORE.category_credentials(owner(), category)
+    with ui.column().classes("w-full gap-3"):
+        with ui.element("div").classes("form-grid"):
+            username = ui.input("Username", value=existing.get("username", "")).props("outlined autocomplete=off").classes("w-full")
+            password = ui.input("Password", password=True, password_toggle_button=True).props(
+                "outlined autocomplete=new-password").classes("w-full")
+            enable = None
+            if category != "console_server":
+                enable = ui.input("Enable / privileged password (optional)", password=True, password_toggle_button=True).props(
+                    "outlined autocomplete=new-password").classes("w-full")
+            fallback_user = ui.input("Fallback username (optional)", value=existing.get("fallback_username", "")).props(
+                "outlined autocomplete=off").classes("w-full")
+            fallback_password = ui.input("Fallback password", password=True, password_toggle_button=True).props(
+                "outlined autocomplete=new-password").classes("w-full")
+        status = ui.label("Encrypted credentials saved for your account" if existing else "No default saved for your account"
+                          ).classes("muted")
+
+        def save():
+            try:
+                owner()
+                STORE.save_category_credentials(owner(), category, username.value or "", password.value or "",
+                                                enable.value if enable else "", fallback_user.value or "",
+                                                fallback_password.value or "")
+                password.value = ""
+                fallback_password.value = ""
+                if enable:
+                    enable.value = ""
+                status.text = "Encrypted credentials saved for your account"
+                ui.notify("Default credentials saved", type="positive")
+            except (ValueError, InvalidToken) as error:
+                notify_error(error)
+
+        def forget():
+            owner()
+            STORE.forget_category_credentials(owner(), category)
+            username.value = ""
+            fallback_user.value = ""
+            status.text = "No default saved for your account"
+
+        with ui.row():
+            ui.button("Save defaults", icon="save", on_click=save)
+            ui.button("Forget defaults", icon="key_off", on_click=forget).props("flat")
+
+
+def credential_sets_panel():
+    def rows():
+        return [{"id": key, "name": values["name"], "username": values["username"],
+                 "enable": "Yes" if values.get("enable_password") else ""}
+                for key, values in sorted(STORE.credential_sets(owner()).items(), key=lambda item: item[1]["name"].casefold())]
+
+    def refresh():
+        table.rows = rows()
+        table.selected = []
+        table.update()
+
+    def edit(existing=None):
+        owner()
+        existing = existing or {}
+        with ui.dialog() as dialog, ui.card().classes("dialog"):
+            ui.label("Edit credential set" if existing else "Add credential set").classes("section-title")
+            name = ui.input("Name", value=existing.get("name", "")).props("outlined dense").classes("w-full")
+            username = ui.input("Username", value=existing.get("username", "")).props("outlined dense autocomplete=off").classes("w-full")
+            password = ui.input("Password", password=True, password_toggle_button=True).props(
+                "outlined dense autocomplete=new-password").classes("w-full")
+            enable = ui.input("Enable / privileged password (optional)", password=True, password_toggle_button=True).props(
+                "outlined dense autocomplete=new-password").classes("w-full")
+            ui.label("Leave password fields blank to keep the saved values.").classes("muted")
+
+            def save():
+                try:
+                    owner()
+                    STORE.save_credential_set(owner(), name.value or "", username.value or "", password.value or "",
+                                              enable.value or "", existing.get("id"))
+                    dialog.close()
+                    refresh()
+                except (ValueError, InvalidToken) as error:
+                    notify_error(error)
+
+            with ui.row().classes("w-full justify-end"):
+                ui.button("Cancel", on_click=dialog.close).props("flat")
+                ui.button("Save credential set", icon="save", on_click=save)
+        dialog.open()
+
+    async def delete():
+        owner()
+        if table.selected and await confirm(f"Remove credential set {table.selected[0]['name']}?", "Remove"):
+            owner()
+            STORE.delete_credential_set(owner(), table.selected[0]["id"])
+            refresh()
+
+    with ui.column().classes("w-full gap-3"):
+        ui.label("Create named logins for devices that do not use the category default, for example a lab account or "
+                 "a vendor-specific firewall account. Pick a set on a switch, firewall or console server.").classes("muted")
+        with ui.row().classes("w-full items-center"):
+            ui.space()
+            ui.button("Add credential set", icon="add", on_click=lambda: edit())
+            ui.button(icon="edit", on_click=lambda: edit(table.selected[0]) if table.selected else None).props(
+                'flat round aria-label="Edit selected set"').tooltip("Edit selected set")
+            ui.button(icon="delete", on_click=delete).props('flat round color=negative aria-label="Remove selected set"').tooltip(
+                "Remove selected set")
+        table = ui.table(columns=[{"name": key, "label": text, "field": key, "align": "left"}
+                                  for key, text in (("name", "Name"), ("username", "Username"), ("enable", "Enable password"))],
+                         rows=rows(), row_key="id", selection="single", pagination=10).classes("w-full")
+
+
+def credentials_panel(refresh_apics, refresh_dashboards):
+    """All saved logins: defaults per category (with login domains) and additional named credential sets."""
+    with ui.column().classes("w-full gap-4"):
+        ui.label("Credentials").classes("section-title")
+        ui.label("Credentials are encrypted and private to your WebUI account. Each device uses its own credential set if "
+                 "you picked one, otherwise the default for its category. ACI switches use the APIC account.").classes("muted")
+        with ui.expansion("APIC defaults and login domain", icon="key").classes("w-full section-expansion"):
+            InventoryCredentials("apic", on_save=refresh_apics)
+        with ui.expansion("Nexus Dashboard defaults and login domain", icon="key").classes("w-full section-expansion"):
+            InventoryCredentials("dashboard", on_save=refresh_dashboards)
+        for category in inventory.CREDENTIAL_CATEGORIES:
+            with ui.expansion(f"{inventory.CATEGORY_LABELS[category]} defaults", icon="key").classes("w-full section-expansion"):
+                credential_category_panel(category)
+        with ui.expansion("Additional credential sets", icon="badge").classes("w-full section-expansion"):
+            credential_sets_panel()
+
+
+def inventory_panel(apic_selector, on_apic_change, apic_extras, dashboard_selector, on_dashboard_change, dashboard_extras):
+    labels = {"apics": "APICs", "console": "Console Servers", "credentials": "Credentials", "firewalls": "Firewalls",
+              "dashboards": "Nexus Dashboards", "switches": "Switches"}
+    menu = ui.select({key: labels[key] for key in sorted(labels, key=lambda key: labels[key].casefold())},
+                     value="apics", label="Inventory").props("outlined").classes("w-full mb-5")
+
+    def page(key):
+        return ui.column().classes("w-full").bind_visibility_from(menu, "value", value=key)
+
+    with page("apics"):
+        refresh_apics = apic_management(apic_selector, on_apic_change, apic_extras)
+    with page("dashboards"):
+        refresh_dashboards = dashboard_management(dashboard_selector, on_dashboard_change, dashboard_extras)
+    with page("credentials"):
+        credentials_panel(refresh_apics, refresh_dashboards)
+    with page("switches"):
+        device_inventory_panel("switch")
+    with page("firewalls"):
+        device_inventory_panel("firewall")
+    with page("console"):
+        device_inventory_panel("console_server")
+    return menu
+
+
+def terminal_directory() -> Path:
+    """The signed-in user's own folder for everything saved from the Terminal tab."""
+    directory = output_directory() / "terminal"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return directory
+
+
+def terminal_files() -> list[dict]:
+    directory = terminal_directory()
+    rows = []
+    for path in sorted(directory.rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            info = path.stat()
+            rows.append({"path": str(path.relative_to(directory)), "size": f"{info.st_size / 1024:.1f} KB",
+                         "modified": datetime.fromtimestamp(info.st_mtime).strftime("%Y-%m-%d %H:%M:%S")})
+    return rows
+
+
+def terminal_file(relative: str) -> Path:
+    directory = terminal_directory().resolve()
+    path = (directory / relative).resolve()
+    if directory not in path.parents or path.is_symlink() or not path.is_file():
+        raise ValueError("That file is not in your Terminal folder")
+    return path
+
+
+def zip_files(paths: list[Path], base: Path) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in paths:
+            archive.write(path, str(path.relative_to(base)))
+    return buffer.getvalue()
+
+
+def terminal_panel():
+    """Open switches, firewalls, terminal servers and console ports: interactive, manual, or a command run."""
+    targets = {"rows": []}
+    sessions = {}
+    selected_ids = set()
+    counter = {"n": 0}
+    client = ui.context.client
+
+    def load_targets():
+        owner()
+        targets["rows"] = terminal.list_targets(STORE)
+        apply_filters()
+
+    def apply_filters():
+        text = (search.value or "").strip().casefold()
+        kind = type_filter.value
+        rows = [row for row in targets["rows"]
+                if (kind == "all" or row["kind_label"] == kind)
+                and (not text or text in f"{row['name']} {row['address']} {row['detail']} {row['kind_label']}".casefold())]
+        table.rows = rows
+        table.selected = [row for row in targets["rows"] if row["id"] in selected_ids and row in rows]
+        table.update()
+
+    def selection_changed():
+        visible = {row["id"] for row in table.rows}
+        selected_ids.difference_update(visible)
+        selected_ids.update(row["id"] for row in table.selected)
+        count.set_text(f"{len(selected_ids)} selected")
+
+    def chosen():
+        return [row for row in targets["rows"] if row["id"] in selected_ids]
+
+    def settings():
+        owner()
+        return {"timeout": int(connect_timeout.value or 20), "command_timeout": int(command_timeout.value or 60),
+                "workers": max(1, min(20, int(workers.value or 5))), "pager": bool(disable_paging.value)}
+
+    # ---- clearing a stuck console line ----------------------------------------------------------------
+    async def offer_clear(route, retry):
+        server = route.server.get("name", "the console server")
+        if not route.line or not (route.server.get("extra") or {}).get("clear_command"):
+            ui.notify("No clear command is configured for this console server (Inventory > Console Servers)",
+                      type="warning")
+            return
+        if not await confirm(f"Clear line {route.line} on {server}? Anyone connected to that console port is "
+                             "disconnected, and its session on the device is reset.", "Clear line"):
+            return
+        try:
+            owner()
+            transcript = await run.io_bound(terminal.clear_line, route)
+            ui.notify(f"Line {route.line} cleared on {server}", type="positive")
+            if transcript.strip():
+                ui.notify(transcript.strip()[-200:], multi_line=True)
+        except (terminal.TerminalError, OSError) as error:
+            notify_error(error, {str(index): secret for index, secret in enumerate(route.log_secrets)})
+            return
+        await retry()
+
+    async def ask_manual_login(label, default_user):
+        with ui.dialog() as dialog, ui.card().classes("dialog"):
+            ui.label(f"Log in to {label}").classes("section-title")
+            ui.label("Used for this session only and never saved.").classes("muted")
+            user = ui.input("Username", value=default_user).props("outlined dense autocomplete=off").classes("w-full")
+            secret = ui.input("Password", password=True, password_toggle_button=True).props(
+                "outlined dense autocomplete=new-password").classes("w-full")
+            with ui.row().classes("w-full justify-end"):
+                ui.button("Cancel", on_click=lambda: dialog.submit(None)).props("flat")
+                ui.button("Connect", icon="login", on_click=lambda: dialog.submit(
+                    {"username": user.value or "", "password": secret.value or "", "source": "the login you entered"}))
+        result = await dialog
+        secret.value = ""
+        return result if result and result["username"] and result["password"] else None
+
+    # ---- interactive and manual sessions ---------------------------------------------------------------
+    async def open_session(target, manual):
+        owner()
+        counter["n"] += 1
+        key = f"s{counter['n']}"
+        label = target["label"]
+        state = {"route": None, "session": None, "log": None, "queue": queue.Queue(), "closed_shown": False,
+                 "manual_login": None, "key": key, "log_file": None}
+        sessions[key] = state
+        with session_tabs:
+            tab = ui.tab(key, label=label)
+        state["tab"] = tab
+        with session_panels:
+            with ui.tab_panel(tab).classes("p-0") as panel:
+                with ui.row().classes("w-full items-center gap-4"):
+                    status = ui.label("Connecting...").classes("muted")
+                    ui.space()
+                    log_box = ui.checkbox("Log this session", value=bool(start_logging.value))
+                    ui.button("Download log", icon="download", on_click=lambda: download_log(state)).props("outline dense")
+                    ui.button("Close session", icon="close", on_click=lambda: close_session(key)).props("outline dense")
+                notice = ui.row().classes("w-full items-center gap-3")
+                xterm = ui.xterm({"cursorBlink": True, "scrollback": 5000, "fontSize": 13, "convertEol": False}
+                                 ).classes("w-full").style("height:520px")
+        state.update(status=status, log_box=log_box, xterm=xterm, notice=notice, panel=panel)
+        session_tabs.set_value(tab)
+        log_box.on_value_change(lambda: toggle_log(state))
+        xterm.on_data(lambda event: state["session"] and state["session"].send(event.data))
+        xterm.on_resize(lambda event: state["session"] and state["session"].resize(event.cols, event.rows))
+        await attempt(state, target, manual)
+
+    async def attempt(state, target, manual):
+        xterm, status, notice = state["xterm"], state["status"], state["notice"]
+        notice.clear()
+        status.set_text("Connecting...")
+        try:
+            route = terminal.build_route(STORE, owner(), target, manual)
+            state["route"] = route
+            manual_login = None
+            if manual and route.kind == "device":
+                manual_login = await ask_manual_login(target["label"], route.attempts[0]["username"] if route.attempts else "")
+                if manual_login is None:
+                    raise terminal.TerminalError("Manual login cancelled")
+                route.log_secrets.append(manual_login["password"])
+            conf = settings()
+            try:
+                cols, rows = max(int(await xterm.get_columns() or 120), 40), max(int(await xterm.get_rows() or 30), 10)
+            except Exception:
+                cols, rows = 120, 30
+            xterm.write(f"Connecting to {route.label} ({route.host}:{route.port})...\r\n")
+            collected = []
+            connection = await run.io_bound(terminal.connect_route, route, conf["timeout"], cols, rows, collected.append,
+                                            manual_login)
+            owner()
+            for note in connection.notes:
+                xterm.write(f"\x1b[36m[{note}]\x1b[0m\r\n")
+            xterm.write("".join(collected) if collected else connection.greeting)
+            session = terminal.ShellSession(connection, state["queue"].put, lambda: state["queue"].put(None))
+            state["session"] = session
+            session.start()
+            status.set_text(f"Connected to {route.host}" + (f":{route.port}" if route.port != 22 else "")
+                            + (f" line {route.line}" if route.line else ""))
+            await xterm.fit()
+        except (terminal.TerminalError, ValueError, OSError) as error:
+            xterm.write(f"\x1b[31m{error}\x1b[0m\r\n")
+            status.set_text("Not connected")
+            route = state.get("route")
+            with notice:
+                ui.label(str(error)).classes("text-negative")
+                if getattr(error, "clearable", False) and route and route.line:
+                    async def retry():
+                        await attempt(state, target, manual)
+
+                    ui.button("Clear line and retry", icon="cleaning_services",
+                              on_click=lambda: offer_clear(route, retry)).props("outline dense")
+
+    def toggle_log(state):
+        if state["log_box"].value and state["log"] is None and state["route"]:
+            path = terminal.log_path(terminal_directory(), state["route"].label)
+            state["log"], state["log_file"] = terminal.SessionLog(path, state["route"].log_secrets), path
+            state["log"].write(f"# Session log for {state['route'].label} started "
+                               f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+            ui.notify(f"Logging to Terminal files: {path.name}", type="positive")
+        elif not state["log_box"].value and state["log"] is not None:
+            state["log"].close()
+            state["log"] = None
+
+    def download_log(state):
+        try:
+            owner()
+            path = state.get("log_file")
+            if not path or not Path(path).is_file():
+                raise ValueError("Turn on Log this session first; there is no log for this session yet")
+            ui.download.content(Path(path).read_bytes(), filename=Path(path).name)
+        except ValueError as error:
+            notify_error(error)
+
+    def close_session(key):
+        state = sessions.pop(key, None)
+        if state is None:
+            return
+        if state["session"]:
+            state["session"].close()
+        if state["log"]:
+            state["log"].close()
+        state["panel"].delete()
+        state["tab"].delete()
+        refresh_files()
+
+    def pump():
+        owner()
+        interval = max(30, int(keepalive_seconds.value or 240))
+        for key, state in list(sessions.items()):
+            lines = []
+            closed = False
+            while not state["queue"].empty():
+                item = state["queue"].get_nowait()
+                if item is None:
+                    closed = True
+                else:
+                    lines.append(item)
+            if lines:
+                text = "".join(lines)
+                state["xterm"].write(text)
+                if state["log"]:
+                    state["log"].write(text)
+            if closed and not state["closed_shown"]:
+                state["closed_shown"] = True
+                state["xterm"].write("\r\n\x1b[33m[The session was closed by the device]\x1b[0m\r\n")
+                state["status"].set_text("Closed")
+            session = state["session"]
+            if keepalive.value and session and not closed:
+                session.keepalive(interval)
+
+    def close_all():
+        for key in list(sessions):
+            state = sessions.pop(key)
+            if state["session"]:
+                state["session"].close()
+            if state["log"]:
+                state["log"].close()
+
+    client.on_disconnect(close_all)
+
+    # ---- command runs ----------------------------------------------------------------------------------
+    run_results = {"rows": [], "directory": None, "ran": False}
+
+    def show_results():
+        results_box.set_visibility(run_results["ran"] and mode.value == "commands")
+
+    async def run_commands(selection, commands):
+        owner()
+        conf = settings()
+        directory = terminal_directory() / f"run-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        directory.mkdir(mode=0o700)
+        run_results.update(rows=[], directory=directory, ran=True)
+        show_results()
+        results_table.rows = []
+        results_table.update()
+        progress.set_text(f"Running {len(commands)} command(s) on {len(selection)} device(s)...")
+        semaphore = asyncio.Semaphore(conf["workers"])
+        account = owner()
+
+        def work(target):
+            route = None
+            try:
+                route = terminal.build_route(STORE, account, target)
+            except (terminal.TerminalError, ValueError) as error:
+                path = directory / (re.sub(r"[^A-Za-z0-9._-]+", "_", target["label"]).strip("_") + ".log")
+                path.write_text(f"# {target['label']}\n# ERROR: {error}\n", encoding="utf-8")
+                path.chmod(0o600)
+                return {"status": "ERROR", "detail": str(error), "route": None, "target": target, "clearable": False,
+                        "file": path}
+            log = terminal.SessionLog(directory / (re.sub(r"[^A-Za-z0-9._-]+", "_", target["label"]).strip("_") + ".log"),
+                                      route.log_secrets)
+            try:
+                log.write(f"# {route.label} ({route.host}) {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+                connection = terminal.connect_route(route, conf["timeout"])
+                try:
+                    for note in connection.notes:
+                        log.write(f"# {note}\n")
+                    pre = terminal.pager_commands(route.device) if conf["pager"] else ()
+                    results = terminal.run_commands(connection.stream, commands, pre, conf["command_timeout"])
+                finally:
+                    connection.close()
+                for result in results:
+                    log.write(f"\n### {route.label}# {result['command']}\n{result['output']}\n"
+                              + ("[timed out waiting for the prompt]\n" if result["timed_out"] else ""))
+                timeouts = sum(item["timed_out"] for item in results)
+                return {"status": "WARNING" if timeouts else "OK", "detail": (f"{timeouts} command(s) timed out"
+                        if timeouts else f"{len(results)} command(s) run"), "route": route, "target": target,
+                        "clearable": False, "file": log.path}
+            except (terminal.TerminalError, OSError, EOFError, ValueError) as error:
+                log.write(f"\n# ERROR: {error}\n")
+                return {"status": "ERROR", "detail": str(error), "route": route,
+                        "target": target, "clearable": getattr(error, "clearable", False), "file": log.path}
+            finally:
+                log.close()
+
+        async def one(target):
+            async with semaphore:
+                try:
+                    outcome = await run.io_bound(work, target)
+                except (terminal.TerminalError, ValueError) as error:
+                    outcome = {"status": "ERROR", "detail": str(error), "route": None, "target": target,
+                               "clearable": False, "file": None}
+                run_results["rows"].append(outcome)
+                results_table.rows = [{"device": item["target"]["label"], "status": item["status"],
+                                       "detail": item["detail"], "file": item["file"].name if item["file"] else ""}
+                                      for item in run_results["rows"]]
+                results_table.update()
+                progress.set_text(f"{len(run_results['rows'])} of {len(selection)} device(s) finished")
+
+        await asyncio.gather(*(one(target) for target in selection))
+        owner()
+        progress.set_text(f"Finished {len(selection)} device(s): "
+                          f"{sum(item['status'] == 'OK' for item in run_results['rows'])} OK, "
+                          f"{sum(item['status'] != 'OK' for item in run_results['rows'])} need attention. "
+                          f"Logs are in your Terminal files under {directory.name}.")
+        refresh_files()
+
+    def selected_result():
+        if len(results_table.selected) != 1:
+            ui.notify("Select one device in the results first", type="warning")
+            return None
+        return next((item for item in run_results["rows"] if item["target"]["label"] == results_table.selected[0]["device"]), None)
+
+    def view_result():
+        item = selected_result()
+        if item and item["file"] and Path(item["file"]).is_file():
+            with ui.dialog() as dialog, ui.card().classes("report-dialog"):
+                ui.label(item["target"]["label"]).classes("section-title")
+                ui.code(Path(item["file"]).read_text(encoding="utf-8")[:200000], language="text").classes("w-full")
+                ui.button("Close", on_click=dialog.close).props("flat")
+            dialog.open()
+
+    async def retry_result():
+        item = selected_result()
+        if not item:
+            return
+        route = item.get("route")
+        if not item["clearable"] or not route or not route.line:
+            ui.notify("Only console ports that failed to connect can be cleared", type="warning")
+            return
+
+        async def retry():
+            await run_commands([item["target"]], parse_commands())
+
+        await offer_clear(route, retry)
+
+    def export_run():
+        owner()
+        directory = run_results["directory"]
+        if not directory or not Path(directory).is_dir():
+            ui.notify("Run commands first", type="warning")
+            return
+        paths = [path for path in sorted(Path(directory).glob("*.log"))]
+        ui.download.content(zip_files(paths, Path(directory)), filename=f"{Path(directory).name}.zip")
+
+    saved_files = {"rows": [], "selected": set()}
+
+    # ---- saved files -----------------------------------------------------------------------------------
+    def apply_file_filter():
+        text = (file_search.value or "").strip().casefold()
+        rows = [row for row in saved_files["rows"] if not text or text in row["path"].casefold()]
+        files_table.rows = rows
+        files_table.selected = [row for row in rows if row["path"] in saved_files["selected"]]
+        files_table.update()
+        file_count.set_text(f"{len(rows)} of {len(saved_files['rows'])} files; {len(saved_files['selected'])} selected")
+
+    def file_selection_changed():
+        saved_files["selected"].difference_update(row["path"] for row in files_table.rows)
+        saved_files["selected"].update(row["path"] for row in files_table.selected)
+        file_count.set_text(f"{len(files_table.rows)} of {len(saved_files['rows'])} files; "
+                            f"{len(saved_files['selected'])} selected")
+
+    def refresh_files():
+        owner()
+        saved_files["rows"] = terminal_files()
+        saved_files["selected"] &= {row["path"] for row in saved_files["rows"]}
+        apply_file_filter()
+
+    def download_files():
+        owner()
+        paths = [terminal_file(path) for path in sorted(saved_files["selected"])]
+        if not paths:
+            ui.notify("Select files to download", type="warning")
+        elif len(paths) == 1:
+            ui.download.content(paths[0].read_bytes(), filename=paths[0].name)
+        else:
+            ui.download.content(zip_files(paths, terminal_directory().resolve()), filename="terminal-files.zip")
+
+    async def delete_files():
+        owner()
+        chosen_paths = sorted(saved_files["selected"])
+        if chosen_paths and await confirm(f"Delete {len(chosen_paths)} file(s)?", "Delete"):
+            for path in chosen_paths:
+                terminal_file(path).unlink()
+            saved_files["selected"].clear()
+            refresh_files()
+
+    # ---- actions ---------------------------------------------------------------------------------------
+    def parse_commands():
+        commands = [line.strip() for line in (commands_box.value or "").splitlines() if line.strip()]
+        if not commands:
+            raise ValueError("Enter at least one command")
+        for command in commands:
+            if len(command) > 500 or any(ord(character) < 32 for character in command):
+                raise ValueError("Commands must be single lines without control characters")
+        return commands
+
+    async def start():
+        try:
+            owner()
+            selection = chosen()
+            if not selection:
+                raise ValueError("Select at least one device")
+            if mode.value == "commands":
+                await run_commands(selection, parse_commands())
+            else:
+                for target in selection:
+                    await open_session(target, mode.value == "manual")
+        except ValueError as error:
+            notify_error(error)
+
+    with ui.column().classes("w-full gap-4"):
+        ui.label("Terminal").classes("section-title")
+        ui.label("Open a terminal on switches, firewalls, terminal servers and console ports from the Inventory, or run "
+                 "a list of commands on many devices and keep the output. Files you save are kept in your own folder.").classes("muted")
+        with ui.row().classes("w-full items-center gap-3 no-wrap"):
+            search = ui.input("Search devices", placeholder="name, address, model...").props("outlined dense clearable").classes("flex-1")
+            type_filter = ui.select(["all", "Switch", "Firewall", "Console server", "Console port"], value="all",
+                                    label="Type").props("outlined dense").style("min-width:200px")
+            ui.button("Refresh list", icon="refresh", on_click=load_targets).props("outline")
+            count = ui.label("0 selected").classes("muted")
+        table = ui.table(columns=[{"name": key, "label": text, "field": key, "align": "left", "sortable": True}
+                                  for key, text in (("kind_label", "Type"), ("name", "Name"), ("address", "IP Address"),
+                                                    ("detail", "Details"))],
+                         rows=[], row_key="id", selection="multiple", pagination=10, on_select=selection_changed).classes("w-full")
+        search.on_value_change(apply_filters)
+        type_filter.on_value_change(apply_filters)
+        mode = ui.toggle({"interactive": "Interactive session", "manual": "Manual login", "commands": "Run commands"},
+                         value="interactive")
+        ui.label("Interactive: logs in for you, then you type. Manual login: opens the console (or asks for a login) so "
+                 "you log in yourself. Run commands: runs your list on every selected device and saves the output.").classes("muted")
+        commands_box = ui.textarea("Commands to run (one per line)", placeholder="show version\nshow interface status"
+                                   ).props("outlined autogrow").classes("w-full code-input").bind_visibility_from(mode, "value", value="commands")
+        with ui.expansion("Session settings", icon="tune").classes("w-full section-expansion"):
+            with ui.element("div").classes("form-grid"):
+                start_logging = ui.checkbox("Start new sessions with logging on", value=False)
+                keepalive = ui.checkbox("Send a keepalive (!) when a session is idle", value=False)
+                keepalive_seconds = ui.number("Keepalive after idle seconds", value=240, min=30, max=3600, precision=0
+                                              ).props("outlined dense")
+                disable_paging = ui.checkbox("Turn paging off before running commands", value=True)
+                workers = ui.number("Devices at once (Run commands)", value=5, min=1, max=20, precision=0).props("outlined dense")
+                connect_timeout = ui.number("Connection timeout (seconds)", value=20, min=5, max=120, precision=0).props("outlined dense")
+                command_timeout = ui.number("Per-command timeout (seconds)", value=60, min=5, max=600, precision=0).props("outlined dense")
+            ui.label("The keepalive sends ! and a backspace after the idle time, so nothing runs; it stops the device "
+                     "logging you out while you are away.").classes("muted")
+        ui.button("Open / Run", icon="play_arrow", on_click=start).bind_text_from(
+            mode, "value", backward=lambda value: "Run commands" if value == "commands" else "Open terminals")
+        with ui.column().classes("w-full gap-2") as results_box:
+            progress = ui.label("").classes("muted")
+            results_table = ui.table(columns=[{"name": key, "label": text, "field": key, "align": "left"}
+                                              for key, text in (("device", "Device"), ("status", "Result"),
+                                                                ("detail", "Detail"), ("file", "Log file"))],
+                                     rows=[], row_key="device", selection="single", pagination=10).classes("w-full")
+            with ui.row().classes("gap-3"):
+                ui.button("View output", icon="visibility", on_click=view_result).props("outline")
+                ui.button("Clear line and retry", icon="cleaning_services", on_click=retry_result).props("outline")
+                ui.button("Export logs (zip)", icon="archive", on_click=export_run).props("outline")
+        show_results()
+        mode.on_value_change(show_results)
+        with ui.column().classes("w-full gap-2 section"):
+            ui.label("Sessions").classes("section-title")
+            session_tabs = ui.tabs().classes("w-full").props("align=left outside-arrows mobile-arrows")
+            session_panels = ui.tab_panels(session_tabs).classes("w-full")
+        with ui.column().classes("w-full gap-2 section"):
+            with ui.row().classes("w-full items-center"):
+                ui.label("My Terminal files").classes("section-title")
+                ui.space()
+                ui.button("Download selected", icon="download", on_click=download_files).props("outline")
+                ui.button("Delete selected", icon="delete", on_click=delete_files).props("outline color=negative")
+                ui.button(icon="refresh", on_click=refresh_files).props('flat round aria-label="Refresh files"')
+            with ui.row().classes("w-full items-center gap-3 no-wrap"):
+                file_search = ui.input("Filter files", placeholder="device, run folder, date...").props(
+                    "outlined dense clearable").classes("flex-1")
+                file_count = ui.label("").classes("muted")
+            files_table = ui.table(columns=[{"name": key, "label": text, "field": key, "align": "left", "sortable": True}
+                                            for key, text in (("path", "File"), ("size", "Size"), ("modified", "Saved"))],
+                                   rows=[], row_key="path", selection="multiple",
+                                   pagination={"rowsPerPage": 10, "sortBy": "modified", "descending": True}
+                                   ).classes("w-full")
+            files_table.on_select(file_selection_changed)
+            file_search.on_value_change(apply_file_filter)
+        ui.timer(0.15, pump)
+    load_targets()
+    refresh_files()
+
+
 @ui.page("/")
 def workspace():
     ui.colors(primary="#0d5cbd", positive="#307c47", negative="#bd3545", warning="#b47c0b")
@@ -2899,24 +3942,24 @@ def workspace():
     with ui.column().classes("workspace gap-0"):
         ui.label("Data Center Operations").classes("heading")
         with ui.tabs().classes("workspace-tabs").props("align=left outside-arrows mobile-arrows") as tabs:
-            apics = ui.tab("APICs", icon="dns")
             documentation = ui.tab("Documentation", icon="menu_book")
-            dashboards = ui.tab("Nexus Dashboards", icon="dns")
+            inventory_tab = ui.tab("Inventory", icon="dns")
             operations = ui.tab("Operations", icon="edit_note")
+            terminal_tab = ui.tab("Terminal", icon="terminal")
             upgrades = ui.tab("Upgrades", icon="system_update_alt")
         with ui.tab_panels(tabs, value=documentation).classes("w-full"):
             with ui.tab_panel(documentation):
                 documentation_panel()
+            with ui.tab_panel(terminal_tab):
+                terminal_panel()
             with ui.tab_panel(upgrades):
                 (apic_selector, on_apic_change), apic_extras = upgrades_panel()
             with ui.tab_panel(operations):
                 operation_controls = operations_panel()
                 dashboard_selector, on_dashboard_change = operation_controls["nd-interface-descriptions"]
-            with ui.tab_panel(apics):
-                apic_management(apic_selector, on_apic_change, apic_extras)
-            with ui.tab_panel(dashboards):
-                dashboard_management(dashboard_selector, on_dashboard_change,
-                                     [value for key, value in operation_controls.items() if key != "nd-interface-descriptions"])
+            with ui.tab_panel(inventory_tab):
+                inventory_panel(apic_selector, on_apic_change, apic_extras, dashboard_selector, on_dashboard_change,
+                                [value for key, value in operation_controls.items() if key != "nd-interface-descriptions"])
 
 
 def main():

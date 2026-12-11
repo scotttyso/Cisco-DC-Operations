@@ -7,3 +7,4 @@ PyYAML>=6.0,<7
 pexpect>=4.9,<5
 paramiko>=3.4,<6
 six>=1.16,<2
+openpyxl>=3.1,<4

@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import inspect
 import hashlib
+import io
 import json
 import os
 import re
@@ -13,7 +14,9 @@ import subprocess
 import sys
 import tempfile
 import tarfile
+import time
 import unittest
+import zipfile
 import yaml
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -439,7 +442,7 @@ class NavigationTests(unittest.TestCase):
                   if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                   and isinstance(node.func.value, ast.Name) and node.func.value.id == "ui"
                   and node.func.attr == "tab" and node.args]
-        self.assertEqual(labels, ["APICs", "Documentation", "Nexus Dashboards", "Operations", "Upgrades"])
+        self.assertEqual(labels, ["Documentation", "Inventory", "Operations", "Terminal", "Upgrades"])
         self.assertEqual(labels, sorted(labels, key=str.casefold))
         self.assertEqual({entry[0] for entry in automation_ui.UPGRADE_CATALOG.values()},
                          {"ACI / APIC Checks", "ACI / Switch Validations", "NX-OS / Upgrade Staging", "NX-OS / Bootflash"})
@@ -2043,6 +2046,706 @@ class NXProcessTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(job.credentials, {})
 
 
+class InventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.store = ProfileStore(self.root / "data", self.root / "keys" / "vault.key")
+        self.store.add_user("operator", "test-web-password")
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def test_device_validation_and_console_server_options(self):
+        import inventory
+        good = {"name": "leaf101", "address": "192.0.2.11", "os": "nx-os", "model": "N9K"}
+        self.assertEqual(inventory.clean_device("switch", good)["os"], "NX-OS")
+        for kind, values in (("switch", {**good, "os": "Linux"}), ("switch", {**good, "name": "bad;name"}),
+                             ("switch", {**good, "address": "host name"}), ("firewall", {**good, "name": ""}),
+                             ("console_server", {**good, "type": "Raritan"}),
+                             ("console_server", {**good, "type": "OpenGear", "ssh_port": "70000"}),
+                             ("console_server", {**good, "type": "OpenGear", "clear_command": "clear line 1; reload"}),
+                             ("firewall", {**good, "notes": "x" * 501})):
+            with self.subTest(kind=kind, values=values), self.assertRaises(ValueError):
+                inventory.clean_device(kind, values)
+        cisco = inventory.clean_device("console_server", {**good, "type": "cisco terminal server"})
+        self.assertEqual(cisco["extra"], {"type": "Cisco terminal server", "protocol": "ssh", "ssh_port": 22,
+                                          "telnet_port": 23, "line_login": False,
+                                          "clear_command": "clear line {line}"})
+        self.assertTrue(inventory.clean_device("console_server", {**good, "type": "OpenGear", "line_login": "Yes"})["extra"]["line_login"])
+        good = {**good, "type": "OpenGear"}
+        telnet = inventory.clean_device("console_server", {**good, "protocol": "Telnet", "telnet_port": "2000"})
+        self.assertEqual((telnet["extra"]["protocol"], telnet["extra"]["telnet_port"]), ("telnet", 2000))
+        for bad in ({"protocol": "rsh"}, {"telnet_port": "0"}, {"telnet_port": "x"}):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                inventory.clean_device("console_server", {**good, **bad})
+
+    def test_import_updates_by_serial_keeps_manual_settings_and_resolves_name_clashes(self):
+        row = {"name": "leaf101", "address": "192.0.2.11", "vendor": "Cisco", "model": "N9K", "serial": "FDO1",
+               "os": "ACI", "fabric": "Asgard"}
+        self.assertEqual(self.store.import_devices("switch", [row], "APIC: Asgard", "apic1")["added"], 1)
+        device = self.store.devices("switch")[0]
+        self.store.save_device("switch", {**row, "credential": "lab", "notes": "spare"}, device["id"])
+        moved = {**row, "address": "192.0.2.99", "name": "leaf101-renamed", "credential": "", "notes": ""}
+        result = self.store.import_devices("switch", [moved], "Nexus Dashboard: ND", "nd1")
+        self.assertEqual((result["added"], result["updated"]), (0, 1))
+        device = self.store.devices("switch")[0]
+        self.assertEqual((device["name"], device["address"], device["credential"], device["notes"], device["source"]),
+                         ("leaf101-renamed", "192.0.2.99", "lab", "spare", "Nexus Dashboard: ND"))
+        other = {**row, "name": "leaf101-renamed", "serial": "FDO2", "fabric": "Wakanda", "address": "192.0.2.50"}
+        self.store.import_devices("switch", [other], "APIC: Wakanda", "apic2")
+        self.assertEqual({item["name"] for item in self.store.devices("switch")},
+                         {"leaf101-renamed", "leaf101-renamed (Wakanda)"})
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.store.save_device("switch", {**row, "name": "LEAF101-RENAMED", "serial": ""})
+
+    def test_console_connections_link_inventory_items_and_reject_duplicates(self):
+        server = self.store.save_device("console_server", {"name": "console-1", "address": "192.0.2.31",
+                                                           "type": "OpenGear"})
+        switch = self.store.save_device("switch", {"name": "leaf101", "address": "192.0.2.11", "os": "NX-OS"})
+        self.store.save_device("firewall", {"name": "fw1", "address": "192.0.2.21"})
+        first = self.store.save_connection(server, {"port": "port01", "item_kind": "switch", "item": "LEAF101"})
+        self.store.save_connection(server, {"port": "port02", "item_kind": "firewall", "item": "fw1"})
+        self.store.save_connection(server, {"port": "port03", "item_kind": "other", "item": "UPS"})
+        with self.assertRaisesRegex(ValueError, "already used"):
+            self.store.save_connection(server, {"port": "port01", "item_kind": "other", "item": "x"})
+        with self.assertRaisesRegex(ValueError, "not in the switch inventory"):
+            self.store.save_connection(server, {"port": "port09", "item_kind": "switch", "item": "missing"})
+        connections = self.store.connections(server)
+        self.assertEqual([(item["port"], item["item_name"], bool(item["item_id"])) for item in connections],
+                         [("port01", "leaf101", True), ("port02", "fw1", True), ("port03", "UPS", False)])
+        result = self.store.import_connections([
+            {"console_server": "CONSOLE-1", "port": "port01", "item_kind": "other", "item": "spare", "_row": 2},
+            {"console_server": "nope", "port": "1", "item_kind": "other", "item": "x", "_row": 3}])
+        self.assertEqual((result["updated"], len(result["errors"])), (1, 1))
+        self.store.delete_devices([switch])
+        self.assertEqual(self.store.connections(server)[1]["item_id"], self.store.devices("firewall")[0]["id"])
+        self.store.delete_devices([server])
+        self.assertEqual(self.store.connections(), [])
+        self.assertIsNotNone(first)
+
+    def test_credential_defaults_and_named_sets_are_private_and_resolved_per_device(self):
+        import inventory
+        self.store.add_user("other", "other-web-password")
+        device = {"kind": "switch", "os": "NX-OS", "credential": ""}
+        with self.assertRaisesRegex(ValueError, "default switches"):
+            inventory.resolve_credentials(self.store, "operator", device)
+        self.store.save_category_credentials("operator", "switch", "netops", "switch-secret")
+        self.assertEqual(inventory.resolve_credentials(self.store, "operator", device)["username"], "netops")
+        with self.assertRaises(ValueError):
+            self.store.save_category_credentials("operator", "switch", "changed", "")
+        set_id = self.store.save_credential_set("operator", "lab", "labuser", "lab-secret", "enable-secret")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.store.save_credential_set("operator", "LAB", "x", "y")
+        picked = inventory.resolve_credentials(self.store, "operator", {**device, "credential": "LAB"})
+        self.assertEqual((picked["username"], picked["enable_password"]), ("labuser", "enable-secret"))
+        self.store.save_credential_set("operator", "lab", "labuser", "", set_id=set_id)
+        self.assertEqual(self.store.credential_set_by_name("operator", "lab")["password"], "lab-secret")
+        with self.assertRaisesRegex(ValueError, "not defined"):
+            inventory.resolve_credentials(self.store, "other", {**device, "credential": "lab"})
+        with self.assertRaises(ValueError):
+            inventory.resolve_credentials(self.store, "other", device)
+        self.assertNotIn(b"lab-secret", self.store.path.read_bytes())
+        self.store.delete_credential_set("operator", set_id)
+        self.assertEqual(self.store.credential_sets("operator"), {})
+
+    def test_aci_switches_use_the_apic_account_and_ssh_domain_format(self):
+        import inventory
+        apic = self.store.save_apic("Asgard", "apic.example.test")
+        self.store.save_credentials("operator", "aci-default", {"username": "shared", "password": "p", "domain": "local"})
+        self.store.save_credentials("operator", "aci:" + apic, {"username": "netops", "password": "q", "domain": "TACACS"})
+        device = {"kind": "switch", "os": "ACI", "credential": "", "source": "APIC: Asgard", "source_id": apic}
+        self.assertEqual(inventory.resolve_credentials(self.store, "operator", device)["username"], "apic#TACACS\\netops")
+        nd_sourced = {**device, "source": "Nexus Dashboard: ND", "source_id": "nd"}
+        self.assertEqual(inventory.resolve_credentials(self.store, "operator", nd_sourced)["username"], "shared")
+
+    def test_spreadsheet_upload_parsing_for_csv_and_excel(self):
+        import inventory
+        text = ("Name,IP Address,Vendor,Model,Serial Number,OS,Bogus\n"
+                "leaf1,192.0.2.1,Cisco,N9K,S1,nx-os,x\n,192.0.2.2,Cisco,N9K,S2,NX-OS,x\n"
+                "leaf1,192.0.2.3,Cisco,N9K,S3,NX-OS,x\nleaf4,192.0.2.4,Cisco,N9K,S4,Linux,x\n")
+        rows = inventory.parse_table("devices.csv", text.encode())
+        valid, errors = inventory.validate_rows("switch", rows)
+        self.assertEqual([item["name"] for item in valid], ["leaf1"])
+        self.assertEqual(len(errors), 3)
+        self.assertTrue(errors[0].startswith("Row 3:"))
+        workbook = inventory.template_xlsx("firewall")
+        sheet = inventory.parse_table("fw.xlsx", workbook)
+        self.assertEqual((sheet[0]["name"], sheet[0]["address"], sheet[0]["os"]), ("fw-edge-1", "192.0.2.21", "PAN-OS"))
+        self.assertEqual(inventory.parse_table("t.csv", inventory.template_csv("connection").encode())[0]["port"], "port01")
+        for name, data in (("x.pdf", b"a"), ("x.csv", b"Name\n"), ("x.csv", b"foo,bar\n1,2\n"), ("x.csv", b"\xff\xfe")):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                inventory.parse_table(name, data)
+
+    def test_controller_inventories_map_to_switch_rows(self):
+        import inventory
+        apic = {"id": "a1", "name": "Asgard"}
+        nodes = [{"name": "leaf101", "oob_ip": "192.0.2.11", "inb_ip": "", "model": "N9K-C9336C", "serial": "S1"},
+                 {"name": "spine1", "oob_ip": "", "inb_ip": "198.51.100.5", "model": "N9K-C9332C", "serial": "S2"},
+                 {"name": "noaddr", "oob_ip": "", "inb_ip": "", "model": "x", "serial": "S3"}]
+        rows = inventory.apic_switch_rows(apic, nodes)
+        self.assertEqual([(row["name"], row["address"], row["os"]) for row in rows],
+                         [("leaf101", "192.0.2.11", "ACI"), ("spine1", "198.51.100.5", "ACI")])
+        payload = {"switches": [
+            {"hostname": "core01", "fabricManagementIp": "192.0.2.51", "model": "N9K-C9336C-FX2", "serialNumber": "C1",
+             "fabricName": "Core", "fabricType": "classicLan", "additionalData": {"usage": "others", "vendor": "Cisco"}},
+            {"hostname": "asgard-leaf", "fabricManagementIp": "", "serialNumber": "A1", "fabricType": "Aci",
+             "telemetryIpCollection": {"outOfBandIpV4Address": "192.0.2.9"}, "fabricName": "Asgard"},
+            {"hostname": "bad", "fabricManagementIp": "0.0.0.0"}]}
+        rows = inventory.dashboard_switch_rows({"id": "n1", "name": "ND"}, payload)
+        self.assertEqual([(row["name"], row["os"], row["address"], row["source"]) for row in rows],
+                         [("core01", "NX-OS", "192.0.2.51", "Nexus Dashboard: ND"),
+                          ("asgard-leaf", "ACI", "192.0.2.9", "Nexus Dashboard: ND")])
+
+
+class InventoryUITests(unittest.TestCase):
+    def test_inventory_pages_render_filter_credentials_and_show_console_connections(self):
+        import automation_ui as web
+        from nicegui import ui
+        from nicegui.client import Client
+        with tempfile.TemporaryDirectory() as directory:
+            store = ProfileStore(Path(directory) / "data", Path(directory) / "vault.key")
+            store.add_user("operator", "test-web-password")
+            store.save_credential_set("operator", "lab", "labuser", "lab-secret")
+            server = store.save_device("console_server", {"name": "console-1", "address": "192.0.2.31", "type": "OpenGear"})
+            store.save_device("switch", {"name": "leaf101", "address": "192.0.2.11", "os": "ACI", "credential": "lab"})
+            store.save_connection(server, {"port": "port01", "item_kind": "switch", "item": "leaf101"})
+            with Client(ui.page("/_inventory_test")), patch.object(web, "STORE", store, create=True), \
+                    patch.object(web, "owner", return_value="operator"):
+                self.assertEqual(web.credential_choices(), {"": "(category default)", "lab": "lab"})
+                with ui.column() as container:
+                    web.credentials_panel(lambda: None, lambda: None)
+                    web.device_inventory_panel("switch")
+                    web.device_inventory_panel("firewall")
+                    web.device_inventory_panel("console_server")
+                tables = [element for element in container.descendants() if isinstance(element, ui.table)]
+                switch_rows = next(table.rows for table in tables if table.rows and "os" in table.rows[0])
+                self.assertEqual((switch_rows[0]["name"], switch_rows[0]["credential_label"]), ("leaf101", "lab"))
+                console = next(table for table in tables if table.rows and "ssh_port" in table.rows[0])
+                self.assertEqual(console.rows[0]["connections"], 1)
+                labels = {element._props.get("label") for element in container.descendants()}
+                self.assertTrue({"Username", "Password"}.issubset(labels))
+                self.assertTrue(any(getattr(element, "text", "") == "Add console server" for element in container.descendants()))
+                container.delete()
+
+    def test_terminal_panel_lists_targets_and_keeps_files_in_the_users_own_folder(self):
+        import automation_ui as web
+        from nicegui import ui
+        from nicegui.client import Client
+        with tempfile.TemporaryDirectory() as directory:
+            store = ProfileStore(Path(directory) / "data", Path(directory) / "vault.key")
+            store.add_user("operator", "test-web-password")
+            store.add_user("other", "test-web-password")
+            server = store.save_device("console_server", {"name": "console-1", "address": "192.0.2.31", "type": "OpenGear"})
+            store.save_device("switch", {"name": "leaf101", "address": "192.0.2.11", "os": "NX-OS"})
+            store.save_connection(server, {"port": "port01", "item_kind": "switch", "item": "leaf101"})
+            current = {"user": "operator"}
+            with Client(ui.page("/_terminal_test")), patch.object(web, "STORE", store, create=True), \
+                    patch.object(web, "DATA_DIR", Path(directory) / "data"), \
+                    patch.object(web, "owner", side_effect=lambda: current["user"]):
+                with ui.column() as container:
+                    web.terminal_panel()
+                tables = [element for element in container.descendants() if isinstance(element, ui.table)]
+                targets = next(table for table in tables if table.rows and "address" in table.rows[0])
+                self.assertEqual({row["type"] for row in targets.rows}, {"device", "console_server", "console_port"})
+                results = next(table for table in tables if table.columns and table.columns[0]["name"] == "device")
+                self.assertFalse(results.parent_slot.parent.visible)
+                self.assertIn("Filter files", {element._props.get("label") for element in container.descendants()})
+                container.delete()
+                mine = web.terminal_directory()
+                (mine / "run-1").mkdir()
+                (mine / "run-1" / "leaf101.log").write_text("output", encoding="utf-8")
+                self.assertEqual([row["path"] for row in web.terminal_files()], ["run-1/leaf101.log"])
+                self.assertEqual(web.terminal_file("run-1/leaf101.log").read_text(encoding="utf-8"), "output")
+                with self.assertRaises(ValueError):
+                    web.terminal_file("../other/anything")
+                self.assertTrue(zipfile.is_zipfile(io.BytesIO(web.zip_files([mine / "run-1" / "leaf101.log"], mine))))
+                current["user"] = "other"
+                self.assertEqual(web.terminal_files(), [])
+
+
+class FakeDevice:
+    """A scripted network device on a console: login prompts, enable mode, paging and a few commands."""
+
+    def __init__(self, users=None, banner="", logged_in=False, privileged=True, silent=False, closes=False, pager=False):
+        self.users = users or {"admin": "secret"}
+        self.out, self.writes, self.state = [], [], "login"
+        self.privileged, self.pager, self.closed_by_remote = privileged, pager, closes
+        self.silent, self.user, self.paused = silent, "", False
+        self.hostname = "sw1"
+        if logged_in:
+            self.state = "exec"
+            self.out.append(f"{banner}\r\n{self.hostname}{'#' if privileged else '>'} ")
+
+    @property
+    def prompt(self):
+        return f"{self.hostname}{'#' if self.privileged else '>'} "
+
+    def close(self):
+        self.closed = True
+
+    def resize(self, cols, rows):
+        pass
+
+    def read(self, timeout):
+        if self.closed_by_remote:
+            raise EOFError("closed")
+        if self.out:
+            return self.out.pop(0)
+        time.sleep(min(timeout, 0.005))
+        return ""
+
+    def say(self, text):
+        self.out.append(text)
+
+    def write(self, text):
+        self.writes.append(text)
+        if self.silent:
+            return
+        if text.endswith("\r"):
+            self.line(text[:-1])
+        elif self.paused and text == " ":
+            self.paused = False
+            self.say("\r\nline3\r\n" + self.prompt)
+
+    def line(self, line):
+        if self.state == "login":
+            if not line:
+                self.say("\r\nlogin: ")
+            else:
+                self.user, self.state = line, "password"
+                self.say(f"{line}\r\nPassword: ")
+        elif self.state == "password":
+            if self.users.get(self.user) == line:
+                self.state = "exec"
+                self.say(f"\r\nWelcome\r\n{self.prompt}")
+            else:
+                self.user, self.state = "", "login"
+                self.say("\r\n% Authentication failed\r\nlogin: ")
+        elif self.state == "enable_password":
+            self.privileged, self.state = line == "enable-secret", "exec"
+            self.say(f"\r\n{self.prompt}")
+        elif not line:
+            self.say(f"\r\n{self.prompt}")
+        elif line == "enable":
+            self.state = "enable_password"
+            self.say("enable\r\nPassword: ")
+        elif line == "clear line 0/0/0":
+            self.say("clear line 0/0/0\r\n[confirm]")
+        elif line == "show run" and self.pager:
+            self.paused = True
+            self.say("show run\r\nline1\r\nline2\r\n --More-- ")
+        elif line == "show version":
+            self.say(f"show version\r\nCisco NX-OS 10.6(3)\r\n{self.prompt}")
+        elif line != "exit":
+            self.say(f"{line}\r\n{self.prompt}")
+
+
+class TelnetTests(unittest.TestCase):
+    """Telnet to a terminal server line: option negotiation, CR NUL, the scripted device login and clearing a line."""
+
+    @staticmethod
+    def serve(banner_bytes=b"", handler=None):
+        import socket
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(5)
+        seen = {"received": b""}
+
+        def run():
+            while True:
+                try:
+                    client, _ = listener.accept()
+                except OSError:
+                    return
+                client.settimeout(5)
+                try:
+                    client.sendall(banner_bytes)
+                    handler(client, seen)
+                except OSError:
+                    pass
+                finally:
+                    client.close()
+
+        threading.Thread(target=run, daemon=True).start()
+        return listener, seen
+
+    def test_negotiation_is_answered_and_stripped_and_enter_is_cr_nul(self):
+        import terminal
+        negotiation = bytes([255, 251, 1, 255, 251, 3, 255, 253, 24, 255, 253, 31]) + b"HelloWorld\r\n"
+
+        def handler(client, seen):
+            seen["received"] = b""
+            while len(seen["received"]) < 25:
+                data = client.recv(100)
+                if not data:
+                    break
+                seen["received"] += data
+
+        listener, seen = self.serve(negotiation, handler)
+        self.addCleanup(listener.close)
+        stream = terminal.open_telnet("127.0.0.1", listener.getsockname()[1], 5)
+        self.assertEqual(stream.read(2), "HelloWorld\r\n")
+        stream.write("a\r")
+        stream.resize(100, 40)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and b"a\r\x00" not in seen["received"]:
+            time.sleep(0.05)
+        stream.close()
+        received = seen["received"]
+        self.assertIn(bytes([255, 253, 1]), received)      # DO ECHO
+        self.assertIn(bytes([255, 253, 3]), received)      # DO SGA
+        self.assertIn(bytes([255, 252, 24]), received)     # WONT TTYPE
+        self.assertIn(bytes([255, 251, 31]), received)     # WILL NAWS
+        self.assertIn(b"a\r\x00", received)
+
+    def test_a_line_over_telnet_gets_the_scripted_device_login_and_a_refused_line_is_reported(self):
+        import terminal
+
+        def handler(client, seen):
+            client.sendall(b"\r\nUsername: ")
+            user = b""
+            while not user.endswith(b"netops\r\x00"):
+                user += client.recv(100)
+            client.sendall(b"\r\nPassword: ")
+            password = b""
+            while not password.endswith(b"pw\r\x00"):
+                password += client.recv(100)
+            seen["login"] = (user.replace(b"\r\x00", b""), password.replace(b"\r\x00", b""))
+            client.sendall(b"\r\nsw1# ")
+            time.sleep(0.5)
+
+        listener, seen = self.serve(b"", handler)
+        self.addCleanup(listener.close)
+        route = terminal.Route(label="sw1", host="127.0.0.1", port=listener.getsockname()[1], protocol="telnet",
+                               kind="console_port", line="0/0/0",
+                               device_attempts=[{"username": "netops", "password": "pw", "source": "test"}])
+        with patch.object(terminal, "PROMPT_QUIET", 0.05):
+            connection = terminal.connect_route(route, timeout=5)
+        connection.close()
+        self.assertEqual(seen["login"], (b"netops", b"pw"))
+        self.assertTrue(any("Telnet" in note for note in connection.notes))
+        self.assertTrue(any("Logged in to the device" in note for note in connection.notes))
+        free_port = listener.getsockname()[1]
+        listener.close()
+        with patch.object(terminal.time, "sleep"), self.assertRaisesRegex(terminal.TerminalError, "Cannot reach"):
+            terminal.connect_route(terminal.Route(label="x", host="127.0.0.1", port=free_port, protocol="telnet",
+                                                  kind="console_port", line="1"), timeout=2)
+
+    def test_double_authentication_logs_in_to_the_terminal_server_then_the_device(self):
+        import terminal
+
+        def read_line(client):
+            data = b""
+            while not data.endswith(b"\r\x00"):
+                chunk = client.recv(100)
+                if not chunk:
+                    raise OSError("closed")
+                data += chunk
+            return data.replace(b"\r\x00", b"")
+
+        def handler(client, seen):
+            seen["terminal_server"] = []
+            while True:
+                client.sendall(b"\r\nUsername: ")
+                user = read_line(client)
+                client.sendall(b"\r\nPassword: ")
+                password = read_line(client)
+                seen["terminal_server"].append((user, password))
+                if password == b"local-secret":
+                    break
+                client.sendall(b"\r\n% Authentication failed\r\n")
+            client.sendall(b"\r\n---\r\nNow Connected to: sw1\r\n---\r\n\r\nsw1 login: ")
+            user = read_line(client)
+            client.sendall(b"\r\nPassword: ")
+            password = read_line(client)
+            seen["device"] = (user, password)
+            client.sendall(b"\r\nsw1# ")
+            time.sleep(0.5)
+
+        listener, seen = self.serve(b"", handler)
+        self.addCleanup(listener.close)
+        route = terminal.Route(
+            label="sw1", host="127.0.0.1", port=listener.getsockname()[1], protocol="telnet", kind="console_port",
+            line="1", line_login=True,
+            attempts=[{"username": "tacacs", "password": "wrong", "source": "ts"},
+                      {"username": "local", "password": "local-secret", "source": "ts fallback"}],
+            device_attempts=[{"username": "netops", "password": "pw", "source": "device"}])
+        with patch.object(terminal, "PROMPT_QUIET", 0.05):
+            connection = terminal.connect_route(route, timeout=10)
+        connection.close()
+        self.assertEqual(seen["terminal_server"], [(b"tacacs", b"wrong"), (b"local", b"local-secret")])
+        self.assertEqual(seen["device"], (b"netops", b"pw"))
+        notes = " ".join(connection.notes)
+        self.assertIn("terminal server with ts fallback (fallback)", notes)
+        self.assertIn("Logged in to the device with device", notes)
+
+    def test_telnet_console_server_routes_use_the_telnet_port_and_tcp_line_ports(self):
+        import terminal
+        with tempfile.TemporaryDirectory() as directory:
+            store = ProfileStore(Path(directory) / "data", Path(directory) / "vault.key")
+            store.add_user("operator", "test-web-password")
+            store.save_category_credentials("operator", "console_server", "termuser", "term-secret")
+            store.save_category_credentials("operator", "switch", "netops", "switch-secret")
+            server = store.save_device("console_server", {"name": "ts1", "address": "192.0.2.31", "protocol": "telnet",
+                                                          "telnet_port": "2023", "type": "Cisco terminal server"})
+            store.save_device("switch", {"name": "leaf101", "address": "192.0.2.11", "os": "NX-OS"})
+            store.save_connection(server, {"port": "2001", "line": "1", "item_kind": "switch", "item": "leaf101"})
+            targets = {row["type"]: row for row in terminal.list_targets(store)}
+            port_route = terminal.build_route(store, "operator", targets["console_port"])
+            self.assertEqual((port_route.protocol, port_route.port, port_route.suffix, port_route.line),
+                             ("telnet", 2001, "", "1"))
+            server_route = terminal.build_route(store, "operator", targets["console_server"])
+            self.assertEqual((server_route.protocol, server_route.port, server_route.scripted), ("telnet", 2023, True))
+            manual = terminal.build_route(store, "operator", targets["console_server"], manual=True)
+            self.assertFalse(manual.scripted)
+            opengear = store.save_device("console_server", {"name": "og", "address": "192.0.2.32", "type": "OpenGear",
+                                                            "protocol": "telnet"})
+            with self.assertRaisesRegex(ValueError, "TCP port"):
+                store.save_connection(opengear, {"port": "port01", "item_kind": "other", "item": "x"})
+
+
+class LegacySSHTests(unittest.TestCase):
+    """A device that only offers SHA-1 key exchange and ssh-rsa is reached by a retry; a modern one is not downgraded."""
+
+    def setUp(self):
+        import terminal
+        terminal.LEGACY_ENDPOINTS.clear()
+        self.addCleanup(terminal.LEGACY_ENDPOINTS.clear)
+
+    @staticmethod
+    def serve(legacy_only, kex_names=None):
+        import socket
+        import paramiko
+        import terminal
+
+        class Interface(paramiko.ServerInterface):
+            def check_auth_password(self, username, password):
+                return paramiko.AUTH_SUCCESSFUL if (username, password) == ("user", "pass") else paramiko.AUTH_FAILED
+
+            def get_allowed_auths(self, username):
+                return "password"
+
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        paramiko.Transport.load_server_moduli()
+        private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(5)
+
+        def accept_all():
+            while True:
+                try:
+                    client, _ = listener.accept()
+                except OSError:
+                    return
+                transport = paramiko.Transport(client)
+                _, legacy_key = terminal._legacy_algorithms()
+                transport.add_server_key(legacy_key(key=private) if legacy_only else paramiko.RSAKey(key=private))
+                if legacy_only:
+                    terminal.allow_legacy_algorithms(transport)
+                    transport._preferred_kex = tuple(kex_names)
+                    transport._preferred_keys = ("ssh-rsa",)
+                try:
+                    transport.start_server(server=Interface())
+                    transport.accept(5)
+                except (paramiko.SSHException, EOFError, OSError):
+                    transport.close()
+
+        threading.Thread(target=accept_all, daemon=True).start()
+        return listener
+
+    def test_each_legacy_key_exchange_is_accepted_after_the_modern_attempt_fails(self):
+        import terminal
+        for name in terminal.LEGACY_KEX:
+            with self.subTest(name):
+                import paramiko
+                if "exchange" in name and not paramiko.Transport.load_server_moduli():
+                    continue
+                listener = self.serve(True, [name])
+                self.addCleanup(listener.close)
+                transport = terminal.open_transport("127.0.0.1", listener.getsockname()[1], "user", "pass", 10)
+                self.assertTrue(transport.is_authenticated() and transport.legacy)
+                transport.close()
+
+    def test_a_device_that_needed_legacy_is_remembered_and_a_busy_line_is_retried(self):
+        import socket
+        import terminal
+        listener = self.serve(True, [terminal.LEGACY_KEX[0]])
+        self.addCleanup(listener.close)
+        port = listener.getsockname()[1]
+        terminal.open_transport("127.0.0.1", port, "user", "pass", 10).close()
+        self.assertIn(("127.0.0.1", port), terminal.LEGACY_ENDPOINTS)
+        real, refusals = socket.create_connection, [ConnectionRefusedError(111, "Connection refused")] * 2
+
+        def busy_then_free(*args, **kwargs):
+            if refusals:
+                raise refusals.pop()
+            return real(*args, **kwargs)
+
+        with patch.object(terminal.socket, "create_connection", side_effect=busy_then_free), \
+                patch.object(terminal.time, "sleep") as sleep:
+            transport = terminal.open_transport("127.0.0.1", port, "user", "pass", 10, refused_retries=3)
+        self.assertTrue(transport.is_authenticated() and transport.legacy)
+        self.assertEqual(sleep.call_count, 2)
+        transport.close()
+        with patch.object(terminal.socket, "create_connection", side_effect=ConnectionRefusedError(111, "refused")), \
+                patch.object(terminal.time, "sleep"):
+            with self.assertRaisesRegex(terminal.TerminalError, "Cannot reach"):
+                terminal.open_transport("127.0.0.1", port, "user", "pass", 10, refused_retries=2)
+
+    def test_a_modern_device_is_not_downgraded_and_bad_logins_still_fail(self):
+        import terminal
+        listener = self.serve(False)
+        self.addCleanup(listener.close)
+        port = listener.getsockname()[1]
+        transport = terminal.open_transport("127.0.0.1", port, "user", "pass", 10)
+        self.assertFalse(transport.legacy)
+        transport.close()
+        with self.assertRaisesRegex(terminal.TerminalError, "rejected"):
+            terminal.open_transport("127.0.0.1", port, "user", "wrong", 10)
+
+
+class TerminalEngineTests(unittest.TestCase):
+    def setUp(self):
+        import terminal
+        self.terminal = terminal
+        self.quiet = patch.object(terminal, "PROMPT_QUIET", 0.01)
+        self.quiet.start()
+        self.addCleanup(self.quiet.stop)
+
+    def attempts(self, *pairs):
+        return [{"username": user, "password": password, "source": f"login {index}"}
+                for index, (user, password) in enumerate(pairs)]
+
+    def test_scripted_login_uses_the_fallback_when_the_first_login_is_rejected(self):
+        device = FakeDevice({"local": "fallback-secret"})
+        index, seen = self.terminal.login_device(device, self.attempts(("admin", "tacacs-secret"),
+                                                                        ("local", "fallback-secret")), timeout=5)
+        self.assertEqual(index, 1)
+        self.assertIn("Welcome", seen)
+        self.assertEqual(device.writes.count("tacacs-secret\r"), 1)
+        first = FakeDevice({"admin": "secret"})
+        self.assertEqual(self.terminal.login_device(first, self.attempts(("admin", "secret")), timeout=5)[0], 0)
+        with self.assertRaisesRegex(self.terminal.TerminalError, "rejected every login"):
+            self.terminal.login_device(FakeDevice(), self.attempts(("admin", "x"), ("root", "y")), timeout=5)
+
+    def test_login_handles_existing_sessions_enable_mode_silence_and_closed_lines(self):
+        already = FakeDevice(logged_in=True)
+        self.assertEqual(self.terminal.login_device(already, self.attempts(("a", "b")), timeout=5)[0], 0)
+        self.assertNotIn("a\r", already.writes)
+        unprivileged = FakeDevice({"admin": "secret"}, privileged=False)
+        self.terminal.login_device(unprivileged, self.attempts(("admin", "secret")), "enable-secret", timeout=5)
+        self.assertIn("enable\r", unprivileged.writes)
+        self.assertTrue(unprivileged.privileged)
+        with self.assertRaises(self.terminal.TerminalError) as silent:
+            self.terminal.login_device(FakeDevice(silent=True), self.attempts(("a", "b")), timeout=1)
+        self.assertTrue(silent.exception.clearable)
+        with self.assertRaises(self.terminal.TerminalError) as closed:
+            self.terminal.login_device(FakeDevice(closes=True), self.attempts(("a", "b")), timeout=5)
+        self.assertTrue(closed.exception.clearable)
+
+    def test_commands_run_with_paging_echo_removed_and_pager_commands_by_os(self):
+        device = FakeDevice(logged_in=True, pager=True)
+        results = self.terminal.run_commands(device, ["show version", "show run"], ("terminal length 0",), timeout=5)
+        self.assertEqual(results[0]["output"], "Cisco NX-OS 10.6(3)")
+        self.assertIn("line1", results[1]["output"])
+        self.assertIn("line3", results[1]["output"])
+        self.assertNotIn("More", results[1]["output"])
+        self.assertFalse(any(item["timed_out"] for item in results))
+        self.assertEqual(self.terminal.pager_commands({"os": "NX-OS"}), ("terminal length 0", "terminal width 511"))
+        self.assertEqual(self.terminal.pager_commands({"os": "ASA"}), ("terminal pager 0",))
+        self.assertEqual(self.terminal.pager_commands({"os": "PAN-OS", "vendor": "Palo Alto"}), ("set cli pager off",))
+        self.assertEqual(self.terminal.pager_commands({"os": "Linux"}), ())
+        self.assertEqual(self.terminal.clean("a\x1b[31mb\x1b[0m\x08c\r\nd"), "ac\nd")
+
+    def test_keepalive_only_fires_when_idle_and_logs_redact_secrets(self):
+        device = FakeDevice(logged_in=True)
+        session = self.terminal.ShellSession(self.terminal.Connection(device, []), lambda text: None, lambda: None)
+        self.assertFalse(session.keepalive(60))
+        session.last_input -= 120
+        self.assertTrue(session.keepalive(60))
+        self.assertEqual(device.writes[-1], "!\x08")
+        self.assertFalse(session.keepalive(60))
+        session.send("show version\r")
+        self.assertFalse(session.keepalive(60))
+        session.close()
+        session.last_input -= 120
+        self.assertFalse(session.keepalive(60))
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.terminal.log_path(Path(directory) / "user", "leaf 101/x")
+            log = self.terminal.SessionLog(path, ["super-secret"])
+            log.write("password super-secret ok\x1b[0m\r\n")
+            log.close()
+            self.assertEqual(path.read_text(), "password [REDACTED] ok\n")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(path.name.startswith("leaf_101_x-"))
+
+    def test_routes_logins_and_clear_line_for_console_ports(self):
+        terminal = self.terminal
+        with tempfile.TemporaryDirectory() as directory:
+            store = ProfileStore(Path(directory) / "data", Path(directory) / "vault.key")
+            store.add_user("operator", "test-web-password")
+            store.save_category_credentials("operator", "console_server", "termuser", "term-secret", "enable-secret")
+            store.save_category_credentials("operator", "switch", "netops", "tacacs-secret", "", "localadmin", "local-secret")
+            server = store.save_device("console_server", {"name": "ts1", "address": "192.0.2.31", "type": "Cisco terminal server"})
+            switch = store.save_device("switch", {"name": "leaf101", "address": "192.0.2.11", "os": "NX-OS"})
+            with self.assertRaisesRegex(ValueError, "TCP port"):
+                store.save_connection(server, {"port": "4x", "item_kind": "switch", "item": "leaf101"})
+            store.save_connection(server, {"port": "3003", "line": "0/0/0", "item_kind": "switch", "item": "leaf101"})
+            targets = {row["type"]: row for row in terminal.list_targets(store)}
+            self.assertEqual(set(targets), {"device", "console_server", "console_port"})
+            self.assertEqual(targets["console_port"]["label"], "leaf101 (console ts1 3003)")
+            route = terminal.build_route(store, "operator", targets["console_port"])
+            self.assertEqual((route.host, route.port, route.line, route.suffix, route.attempts[0]["username"]),
+                             ("192.0.2.31", 3003, "0/0/0", "", "termuser"))
+            self.assertEqual([item["username"] for item in route.device_attempts], ["netops", "localadmin"])
+            self.assertIn("local-secret", route.log_secrets)
+            manual = terminal.build_route(store, "operator", targets["console_port"], manual=True)
+            self.assertEqual(manual.device_attempts, [])
+            direct = terminal.build_route(store, "operator", targets["device"])
+            self.assertEqual((direct.host, direct.line, len(direct.attempts)), ("192.0.2.11", "", 2))
+
+            calls = []
+
+            def fake_transport(host, port, username, password, timeout, **kwargs):
+                calls.append((host, username))
+                if password == "tacacs-secret":
+                    raise terminal.TerminalError(f"{host} rejected the login for {username}")
+                return object()
+
+            device = FakeDevice(logged_in=True)
+            with patch.object(terminal, "open_transport", side_effect=fake_transport), \
+                    patch.object(terminal, "open_shell", return_value=device):
+                connection = terminal.connect_route(direct, timeout=5)
+                self.assertEqual(calls, [("192.0.2.11", "netops"), ("192.0.2.11", "localadmin")])
+                self.assertTrue(any("fallback" in note for note in connection.notes))
+                calls.clear()
+                port_device = FakeDevice({"netops": "tacacs-secret"})
+            with patch.object(terminal, "open_transport", side_effect=lambda *args, **kwargs: calls.append(args[1:3]) or object()), \
+                    patch.object(terminal, "open_shell", return_value=port_device):
+                connection = terminal.connect_route(route, timeout=5)
+                self.assertEqual(calls, [(3003, "termuser")])
+                self.assertTrue(any("Logged in to the device" in note for note in connection.notes))
+            console = FakeDevice(logged_in=True, privileged=False)
+            with patch.object(terminal, "open_transport", return_value=object()), \
+                    patch.object(terminal, "open_shell", return_value=console):
+                transcript = terminal.clear_line(route, timeout=5)
+            self.assertIn("clear line 0/0/0\r", console.writes)
+            self.assertIn("[confirm]", transcript)
+            self.assertIn("enable\r", console.writes)
+            store.save_device("console_server", {"name": "ts2", "address": "192.0.2.32", "type": "OpenGear"})
+            opengear = next(item for item in store.devices("console_server") if item["name"] == "ts2")
+            store.save_connection(next(item for item in store.devices("console_server") if item["name"] == "ts2")["id"],
+                                  {"port": "port01", "item_kind": "other", "item": "box"})
+            og_route = terminal.build_route(store, "operator", next(
+                row for row in terminal.list_targets(store) if row["type"] == "console_port" and row["port"] == "port01"))
+            self.assertEqual((og_route.port, og_route.suffix, og_route.line), (22, "port01", "port01"))
+            with self.assertRaisesRegex(terminal.TerminalError, "No clear command"):
+                terminal.clear_line(terminal.Route(label="x", host="h", line="1", server=opengear))
+            self.assertIsNotNone(switch)
+
+
 class FakeChannel:
     """Scripted pseudo-terminal channel for the pre-upgrade script runner."""
 
@@ -2213,7 +2916,7 @@ class DocumentationTests(unittest.TestCase):
                 self.assertIn(f"(#doc/{slug})", index, f"Start Here does not link to {slug}")
                 self.assertIn("(#doc/index)", text, f"{slug} has no link back to Start Here")
         self.assertIn("add", index.lower())
-        self.assertLess(index.index("Before you start: add your inventories"), index.index("Which page do I use?"))
+        self.assertLess(index.index("Before you start: set up the Inventory"), index.index("Which page do I use?"))
         with self.assertRaises(ValueError):
             web.document_text("../README")
         packaging = appliance_module("dc_package_docs", "scripts/package_source.py")

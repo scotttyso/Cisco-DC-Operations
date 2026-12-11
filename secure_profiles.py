@@ -16,6 +16,8 @@ from uuid import uuid4
 
 from cryptography.fernet import Fernet
 
+import inventory
+
 
 def password_hash(password: str) -> str:
     if len(password) < 12:
@@ -131,6 +133,16 @@ class ProfileStore:
                     PRIMARY KEY (issuer, subject));
                 CREATE TABLE IF NOT EXISTS switch_platforms (
                     model TEXT PRIMARY KEY, family TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS inventory_devices (
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE, address TEXT NOT NULL,
+                    vendor TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', serial TEXT NOT NULL DEFAULT '',
+                    os TEXT NOT NULL DEFAULT '', fabric TEXT NOT NULL DEFAULT '', credential TEXT NOT NULL DEFAULT '',
+                    fallback TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'Manual',
+                    source_id TEXT NOT NULL DEFAULT '', extra TEXT NOT NULL DEFAULT '{}', UNIQUE (kind, name));
+                CREATE TABLE IF NOT EXISTS console_connections (
+                    id TEXT PRIMARY KEY, console_id TEXT NOT NULL, port TEXT NOT NULL, item_kind TEXT NOT NULL,
+                    item_id TEXT NOT NULL DEFAULT '', item_name TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '',
+                    UNIQUE (console_id, port));
                 CREATE TABLE IF NOT EXISTS nexus_dashboards (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, address TEXT NOT NULL,
                     domain TEXT NOT NULL, verify_tls INTEGER NOT NULL);
@@ -143,6 +155,10 @@ class ProfileStore:
                     database.execute(f"ALTER TABLE users ADD COLUMN {name} {declaration}")
             if "role" not in columns:
                 database.execute("UPDATE users SET role = 'admin' WHERE rowid = (SELECT MIN(rowid) FROM users)")
+            if "line" not in {row["name"] for row in database.execute("PRAGMA table_info(console_connections)")}:
+                database.execute("ALTER TABLE console_connections ADD COLUMN line TEXT NOT NULL DEFAULT ''")
+            if "fallback" not in {row["name"] for row in database.execute("PRAGMA table_info(inventory_devices)")}:
+                database.execute("ALTER TABLE inventory_devices ADD COLUMN fallback TEXT NOT NULL DEFAULT ''")
             apic_columns = {row["name"] for row in database.execute("PRAGMA table_info(apics)")}
             if "domain" not in apic_columns:
                 database.execute("ALTER TABLE apics ADD COLUMN domain TEXT NOT NULL DEFAULT 'local'")
@@ -364,6 +380,251 @@ class ProfileStore:
     def delete_switch_platform(self, model: str) -> None:
         with self.connection() as database:
             database.execute("DELETE FROM switch_platforms WHERE model = ?", (normalize_switch_model(model),))
+
+    # ---- Device inventory (shared by all WebUI users) -------------------------------------------------
+
+    @staticmethod
+    def _device(row) -> dict:
+        device = dict(row)
+        device["extra"] = json.loads(device.get("extra") or "{}")
+        return device
+
+    def devices(self, kind: str) -> list[dict]:
+        if kind not in inventory.KINDS:
+            raise ValueError("Unknown inventory type")
+        with self.connection() as database:
+            rows = database.execute("SELECT * FROM inventory_devices WHERE kind = ? ORDER BY name COLLATE NOCASE",
+                                    (kind,)).fetchall()
+        return [self._device(row) for row in rows]
+
+    def device(self, device_id: str) -> dict | None:
+        with self.connection() as database:
+            row = database.execute("SELECT * FROM inventory_devices WHERE id = ?", (device_id,)).fetchone()
+        return self._device(row) if row else None
+
+    def save_device(self, kind: str, values: dict, device_id: str | None = None, source: str = "Manual",
+                    source_id: str = "") -> str:
+        device = inventory.clean_device(kind, values)
+        with self.connection() as database:
+            try:
+                if device_id:
+                    current = database.execute("SELECT source, source_id FROM inventory_devices WHERE id = ? AND kind = ?",
+                                               (device_id, kind)).fetchone()
+                    if not current:
+                        raise ValueError("That device no longer exists")
+                    database.execute(
+                        """UPDATE inventory_devices SET name=?, address=?, vendor=?, model=?, serial=?, os=?, fabric=?,
+                           credential=?, fallback=?, notes=?, extra=? WHERE id = ?""",
+                        (device["name"], device["address"], device["vendor"], device["model"], device["serial"],
+                         device["os"], device["fabric"], device["credential"], device["fallback"], device["notes"],
+                         json.dumps(device["extra"]), device_id))
+                    return device_id
+                device_id = uuid4().hex
+                database.execute(
+                    """INSERT INTO inventory_devices (id, kind, name, address, vendor, model, serial, os, fabric,
+                       credential, fallback, notes, source, source_id, extra) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (device_id, kind, device["name"], device["address"], device["vendor"], device["model"],
+                     device["serial"], device["os"], device["fabric"], device["credential"], device["fallback"],
+                     device["notes"], source, source_id, json.dumps(device["extra"])))
+                return device_id
+            except sqlite3.IntegrityError:
+                raise ValueError(f"A {inventory.KIND_SINGULAR[kind]} named "
+                                 f"{device['name']!r} already exists") from None
+
+    def delete_devices(self, device_ids: list[str]) -> None:
+        with self.connection() as database:
+            for device_id in device_ids:
+                database.execute("DELETE FROM console_connections WHERE console_id = ?", (device_id,))
+                database.execute("UPDATE console_connections SET item_id = '' WHERE item_id = ?", (device_id,))
+                database.execute("DELETE FROM inventory_devices WHERE id = ?", (device_id,))
+
+    def import_devices(self, kind: str, rows: list[dict], source: str = "Upload", source_id: str = "") -> dict:
+        """Add or update devices. Existing devices are matched by serial number, else by name; credentials and notes
+        you set are kept unless the row supplies a value."""
+        result = {"added": 0, "updated": 0, "errors": []}
+        for row in rows:
+            try:
+                device = inventory.clean_device(kind, row)
+            except ValueError as error:
+                result["errors"].append(f"{row.get('name', '?')}: {error}")
+                continue
+            origin = row.get("source") or source
+            origin_id = row.get("source_id") or source_id
+            with self.connection() as database:
+                existing = None
+                if device["serial"]:
+                    existing = database.execute("SELECT * FROM inventory_devices WHERE kind = ? AND serial = ? "
+                                                "AND serial != ''", (kind, device["serial"])).fetchone()
+                if existing is None:
+                    existing = database.execute("SELECT * FROM inventory_devices WHERE kind = ? AND name = ? "
+                                                "COLLATE NOCASE", (kind, device["name"])).fetchone()
+                    if existing and device["serial"] and existing["serial"] and existing["serial"] != device["serial"]:
+                        device["name"] = f"{device['name']} ({device['fabric'] or device['serial']})"[:64]
+                        existing = database.execute("SELECT * FROM inventory_devices WHERE kind = ? AND name = ? "
+                                                    "COLLATE NOCASE", (kind, device["name"])).fetchone()
+                if existing:
+                    merged = {key: device[key] or existing[key] for key in
+                              ("vendor", "model", "serial", "os", "fabric", "credential", "fallback", "notes")}
+                    extra = {**json.loads(existing["extra"] or "{}"), **device["extra"]}
+                    conflict = database.execute("SELECT 1 FROM inventory_devices WHERE kind = ? AND name = ? "
+                                                "COLLATE NOCASE AND id != ?", (kind, device["name"],
+                                                                               existing["id"])).fetchone()
+                    name = existing["name"] if conflict else device["name"]
+                    database.execute(
+                        """UPDATE inventory_devices SET name=?, address=?, vendor=?, model=?, serial=?, os=?, fabric=?,
+                           credential=?, fallback=?, notes=?, source=?, source_id=?, extra=? WHERE id = ?""",
+                        (name, device["address"], merged["vendor"], merged["model"], merged["serial"], merged["os"],
+                         merged["fabric"], merged["credential"], merged["fallback"], merged["notes"], origin, origin_id,
+                         json.dumps(extra), existing["id"]))
+                    result["updated"] += 1
+                else:
+                    database.execute(
+                        """INSERT INTO inventory_devices (id, kind, name, address, vendor, model, serial, os, fabric,
+                           credential, fallback, notes, source, source_id, extra)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (uuid4().hex, kind, device["name"], device["address"], device["vendor"], device["model"],
+                         device["serial"], device["os"], device["fabric"], device["credential"], device["fallback"],
+                         device["notes"], origin, origin_id, json.dumps(device["extra"])))
+                    result["added"] += 1
+        return result
+
+    def connections(self, console_id: str | None = None) -> list[dict]:
+        query = """SELECT c.*, s.name AS console_name FROM console_connections c
+                   JOIN inventory_devices s ON s.id = c.console_id"""
+        with self.connection() as database:
+            rows = (database.execute(query + " WHERE c.console_id = ? ORDER BY c.port", (console_id,)) if console_id
+                    else database.execute(query + " ORDER BY s.name COLLATE NOCASE, c.port")).fetchall()
+        return [dict(row) for row in rows]
+
+    def _resolve_item(self, database, values: dict) -> tuple[str, str]:
+        if values["item_kind"] == "other":
+            return "", values["item"]
+        row = database.execute("SELECT id, name FROM inventory_devices WHERE kind = ? AND name = ? COLLATE NOCASE",
+                               (values["item_kind"], values["item"])).fetchone()
+        if not row:
+            raise ValueError(f"{values['item']!r} is not in the {values['item_kind']} inventory")
+        return row["id"], row["name"]
+
+    def save_connection(self, console_id: str, values: dict, connection_id: str | None = None) -> str:
+        connection = inventory.clean_connection(values)
+        with self.connection() as database:
+            server = database.execute("SELECT extra FROM inventory_devices WHERE id = ? AND kind = 'console_server'",
+                                      (console_id,)).fetchone()
+            if not server:
+                raise ValueError("Select a console server")
+            extra = json.loads(server["extra"] or "{}")
+            if extra.get("type") == "Cisco terminal server" or extra.get("protocol") == "telnet":
+                if not (connection["port"].isdigit() and 1 <= int(connection["port"]) <= 65535):
+                    raise ValueError("For a Cisco terminal server, or any console server used over Telnet, the Port is "
+                                     "the TCP port that reaches the line (for example 3003 or 2001)")
+            item_id, item_name = self._resolve_item(database, connection)
+            try:
+                if connection_id:
+                    database.execute("UPDATE console_connections SET port=?, line=?, item_kind=?, item_id=?, "
+                                     "item_name=?, notes=? WHERE id = ? AND console_id = ?",
+                                     (connection["port"], connection["line"], connection["item_kind"], item_id,
+                                      item_name, connection["notes"], connection_id, console_id))
+                    return connection_id
+                connection_id = uuid4().hex
+                database.execute("INSERT INTO console_connections (id, console_id, port, line, item_kind, item_id, "
+                                 "item_name, notes) VALUES (?,?,?,?,?,?,?,?)",
+                                 (connection_id, console_id, connection["port"], connection["line"],
+                                  connection["item_kind"], item_id, item_name, connection["notes"]))
+                return connection_id
+            except sqlite3.IntegrityError:
+                raise ValueError(f"Port {connection['port']} is already used on this console server") from None
+
+    def delete_connections(self, connection_ids: list[str]) -> None:
+        with self.connection() as database:
+            for connection_id in connection_ids:
+                database.execute("DELETE FROM console_connections WHERE id = ?", (connection_id,))
+
+    def import_connections(self, rows: list[dict]) -> dict:
+        result = {"added": 0, "updated": 0, "errors": []}
+        for row in rows:
+            label = f"Row {row.get('_row', '?')}"
+            with self.connection() as database:
+                server = database.execute("SELECT id FROM inventory_devices WHERE kind = 'console_server' AND "
+                                          "name = ? COLLATE NOCASE", ((row.get("console_server") or "").strip(),)
+                                          ).fetchone()
+            if not server:
+                result["errors"].append(f"{label}: console server {row.get('console_server', '')!r} is not in the inventory")
+                continue
+            try:
+                port = inventory.clean_connection(row)["port"]
+                existing = next((item for item in self.connections(server["id"]) if item["port"] == port), None)
+                self.save_connection(server["id"], row, existing["id"] if existing else None)
+                result["updated" if existing else "added"] += 1
+            except ValueError as error:
+                result["errors"].append(f"{label}: {error}")
+        return result
+
+    # ---- Credential defaults and named credential sets (private to each WebUI user) --------------------
+
+    def category_credentials(self, owner: str, category: str) -> dict:
+        if category not in inventory.CREDENTIAL_CATEGORIES:
+            raise ValueError("Unknown credential category")
+        return self.credentials(owner, "cred-default:" + category)
+
+    def save_category_credentials(self, owner: str, category: str, username: str, password: str,
+                                  enable_password: str = "", fallback_username: str = "",
+                                  fallback_password: str = "") -> dict:
+        existing = self.category_credentials(owner, category)
+        username, fallback_username = username.strip(), fallback_username.strip()
+        if not username:
+            raise ValueError("Enter a username")
+        if not password and username != existing.get("username"):
+            raise ValueError("Enter a password for the changed username")
+        values = {"username": username, "password": password or existing.get("password", "")}
+        enable = enable_password or existing.get("enable_password", "")
+        if enable:
+            values["enable_password"] = enable
+        if fallback_username:
+            if not fallback_password and fallback_username != existing.get("fallback_username"):
+                raise ValueError("Enter a password for the fallback username")
+            values["fallback_username"] = fallback_username
+            values["fallback_password"] = fallback_password or existing.get("fallback_password", "")
+        self.save_credentials(owner, "cred-default:" + category, values)
+        return values
+
+    def forget_category_credentials(self, owner: str, category: str) -> None:
+        self.forget_credentials(owner, "cred-default:" + category)
+
+    def credential_sets(self, owner: str) -> dict[str, dict]:
+        return self.credentials(owner, "cred-sets").get("sets", {})
+
+    def credential_set_by_name(self, owner: str, name: str) -> dict:
+        return next((values for values in self.credential_sets(owner).values()
+                     if values["name"].casefold() == name.casefold()), {})
+
+    def save_credential_set(self, owner: str, name: str, username: str, password: str,
+                            enable_password: str = "", set_id: str | None = None) -> str:
+        name, username = name.strip(), username.strip()
+        if not inventory.SET_NAME_RE.fullmatch(name):
+            raise ValueError("Name the set with letters, digits, '.', '_', '-' or spaces (up to 48 characters)")
+        if not username:
+            raise ValueError("Enter a username")
+        sets = self.credential_sets(owner)
+        if any(values["name"].casefold() == name.casefold() and key != set_id for key, values in sets.items()):
+            raise ValueError(f"A credential set named {name!r} already exists")
+        previous = sets.get(set_id, {}) if set_id else {}
+        if set_id and not previous:
+            raise ValueError("That credential set no longer exists")
+        if not password and (not previous or previous.get("username") != username):
+            raise ValueError("Enter a password" if not previous else "Enter a password for the changed username")
+        values = {"name": name, "username": username, "password": password or previous["password"]}
+        enable = enable_password or previous.get("enable_password", "")
+        if enable:
+            values["enable_password"] = enable
+        set_id = set_id or uuid4().hex
+        sets[set_id] = values
+        self.save_credentials(owner, "cred-sets", {"sets": sets})
+        return set_id
+
+    def delete_credential_set(self, owner: str, set_id: str) -> None:
+        sets = self.credential_sets(owner)
+        sets.pop(set_id, None)
+        self.save_credentials(owner, "cred-sets", {"sets": sets})
 
     def apics(self) -> list[dict]:
         with self.connection() as database:

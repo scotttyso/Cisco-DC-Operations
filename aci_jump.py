@@ -28,7 +28,7 @@ class NexusDashboardSSH:
         if not all(re.fullmatch(r"[A-Za-z0-9_.:-]+", host or "") for host in hosts):
             raise ValueError("Invalid switch or Nexus Dashboard SSH hostname")
         if jump is not None and not jump.get("password"):
-            raise ValueError("Save the rescue-user password on the Nexus Dashboards tab")
+            raise ValueError("Save the rescue-user password under Inventory > Credentials")
         if nd_source_interface is not None and not re.fullmatch(r"[A-Za-z0-9_.:-]+", nd_source_interface):
             raise ValueError("Invalid Nexus Dashboard SSH source interface")
         helpers = jump_helpers()

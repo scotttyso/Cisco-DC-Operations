@@ -138,6 +138,10 @@ class InterfaceDescriptions:
         groups = nd_helpers()["load_existing_groups"](self.client, switches)
         return groups, [self._row(switch) for switch in switches]
 
+    def raw_switch_inventory(self):
+        helpers = nd_helpers()
+        return helpers["fetch_all"](self.client, helpers["INVENTORY"], "switches")
+
     def models(self) -> list[dict]:
         """Distinct NX-OS switch models in ND inventory with how many switches use each."""
         helpers = nd_helpers()

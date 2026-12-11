@@ -1,12 +1,13 @@
 # Nexus Dashboards
 
-The **Nexus Dashboards** tab holds the Nexus Dashboard (ND) inventory and the **Switch platforms** table. Set both
+**Inventory > Nexus Dashboards** holds the Nexus Dashboard (ND) inventory and the **Switch platforms** table. Set both
 up before using **Operations** or [NX-OS / Upgrade Staging](#doc/upgrades-staging). Return to
 [Start Here](#doc/index).
 
 ## Nexus Dashboard inventory
 
-1. Expand **Shared Nexus Dashboard credentials** and save your **Login domain**, username, password, and
+1. Under **Inventory > Credentials > Nexus Dashboard defaults and login domain** (see
+   [Credentials](#doc/inventory-credentials)) save your **Login domain**, username, password, and
    **Rescue-user password**. The API password and the rescue-user password are different fields. The rescue-user
    password is only needed when SSH to switches is relayed through ND.
 2. Click **Add Nexus Dashboard**, enter a display name and its HTTPS address, choose whether to verify its

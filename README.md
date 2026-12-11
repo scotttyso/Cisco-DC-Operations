@@ -41,11 +41,17 @@ source-bundle downloads, backups, installation, and validation.
 
 ### Navigation
 
-Top-level tabs are alphabetical: **APICs**, **Documentation**, **Nexus Dashboards**,
-**Operations**, and **Upgrades**. **Documentation** is the page shown after sign-in: its
-Start Here guide explains that the APIC and Nexus Dashboard inventories must be added before
-Operations and Upgrades work, and links to a guide for every tab and workflow (the Markdown
-sources are in [docs/ui/](docs/ui/)). Under **Upgrades**, the **Upgrade workflow** dropdown
+Top-level tabs are alphabetical: **Documentation**, **Inventory**, **Operations**, **Terminal**, and **Upgrades**.
+**Documentation** is the page shown after sign-in: its Start Here guide explains that the inventories must be set
+up before Operations and Upgrades work, and links to a guide for every tab and workflow (the Markdown sources are in
+[docs/ui/](docs/ui/)). **Inventory** has its own menu: **APICs**, **Console Servers**, **Credentials**, **Firewalls**,
+**Nexus Dashboards** and **Switches**. APICs and Nexus Dashboards used to be separate tabs; their shared credentials
+moved to **Inventory > Credentials**, which also holds the defaults for console servers, firewalls and switches and
+additional named credential sets (private to each user). The device inventories (switches, firewalls, console servers
+and the devices cabled to each console port) are shared by all users and can be filled by hand, from a CSV or Excel
+upload, or (switches) pulled from an APIC or Nexus Dashboard. **Terminal** opens interactive or manual login sessions (with optional logging and idle keepalive) on switches,
+firewalls, terminal servers and console ports, or runs a list of commands on many devices and saves the output to your
+own per-user folder; failed console logins offer to clear the line. Under **Upgrades**, the **Upgrade workflow** dropdown
 selects **ACI / APIC Checks**, **ACI / Switch Validations**, **NX-OS / Bootflash**, or
 **NX-OS / Upgrade Staging**. Forms keep their state while switching workflows.
 The separate **Operations** dropdown continues to select day-to-day tools.
@@ -79,10 +85,10 @@ or snapshots are removed by this migration.
 
 ### APIC Inventory and Credentials
 
-1. Sign in and open **APICs**. Set the shared **DNS Domain**, then add each APIC's display name, IP/FQDN, and certificate
+1. Sign in and open **Inventory > APICs**. Set the shared **DNS Domain**, then add each APIC's display name, IP/FQDN, and certificate
    verification setting for each fabric. HTTPS certificate verification is on
    by default. Disable it explicitly only for a trusted self-signed lab APIC.
-2. Expand **Shared APIC credentials**, enter the Login domain and username/password once, and save.
+2. Under **Inventory > Credentials > APIC defaults and login domain**, enter the Login domain and username/password once, and save.
   This is your default account for all APICs. Each WebUI user has separate,
   encrypted defaults; passwords are never shared between WebUI accounts.
 3. **Login domain** defaults to `local`. To use a different domain or
@@ -113,7 +119,7 @@ not a per-APIC field or hard-coded Python value. It is used only
 when a switch has neither an in-band nor an OOB address and its name is not already fully qualified.
 Leave it blank to use the server's DNS search domains. A single unique domain in
 older per-APIC settings migrates automatically. Conflicting old values produce a
-warning on **APICs** instead of choosing one; save the correct shared DNS Domain.
+warning on **Inventory > APICs** instead of choosing one; save the correct shared DNS Domain.
 IP addresses and fully qualified names are never modified.
 
 ### ACI SSH Through Nexus Dashboard
@@ -127,7 +133,7 @@ automation server --SSH/rescue-user--> Nexus Dashboard --SSH/APIC account--> lea
 
 Only CLI SSH uses the jump. APIC discovery and all ND API requests remain direct
 HTTPS from the automation server. Select a saved **SSH jump dashboard** and save
-its rescue-user password on **Nexus Dashboards** before running captures.
+its rescue-user password under **Inventory > Credentials** before running captures.
 ND must already allow rescue-user SSH and outbound SSH to the switches. No SSH
 service, fabric configuration, or appliance permissions are enabled by this tool.
 
@@ -373,7 +379,7 @@ are unchanged. Authentication protection is per job, not a cross-job lockout gua
     fabric (see below).
 
   **Cloud Scale vs Silicon One:** ND does not say which NX-OS image family (`nxos64-cs` or
-  `nxos64-s1`) a model needs, so the **Nexus Dashboards** tab has a **Switch platforms** table. Choose a
+  `nxos64-s1`) a model needs, so **Inventory > Nexus Dashboards** has a **Switch platforms** table. Choose a
   dashboard and click **Pull models from inventory** to list every model in ND inventory; new models
   default to **Cloud Scale**, so switch Silicon One models (for example `N9364E-SG2-O`) to
   **Silicon One**. You can also type a model you plan to deploy. Existing choices are never changed by
@@ -499,7 +505,7 @@ menu label and panel builder; operation-specific forms stay under their selected
 Select **Operations / Nexus Dashboard - Push Telemetry** to preview and push
 software telemetry configuration from ND to a list of switches.
 
-1. Select an appliance configured on **Nexus Dashboards**. Its saved shared or
+1. Select an appliance configured on **Inventory > Nexus Dashboards**. Its saved shared or
    overridden API credentials and **Rescue-user password** are used for ND.
    Choose **Direct SSH** or **SSH via Nexus Dashboard**, using the same selector
    as ACI Checks. **SSH via Nexus Dashboard** is selected by default, using the ND
